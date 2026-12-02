@@ -2,6 +2,8 @@
 
 > **3.1.0** — 在 3.0 的分层之上加了「她自己会记、会改、会按问法找」：自写事实、问法路由、图片记忆、课表与结构字段、窗口缺口回填。
 > 升级前仍建议备份数据目录；3.0 的库可直接用。
+>
+> **版本定位**：本仓库是记忆引擎 3.1.0 的冻结投影版（独立仓库，仅作参考），不再单独发版；后续版本统一在 [DeepSeek-memory-partner](https://github.com/Ido1um/DeepSeek-memory-partner) 更新。
 
 一个给聊天机器人用的**可审计、会遗忘、能轮转**的长期记忆引擎。
 
@@ -220,7 +222,7 @@ examples/      宿主适配器最小示例
 
 ## 隐私
 
-仓库里没有任何真实聊天记录、账号、令牌或本机路径；示例账号一律是占位符（`private:10001`）。发布前会跑 `node scripts/scan-secrets.mjs` 自检。你自己的 `config.json`、`workbench/.workbench-token` 与 `data/` 都已在 `.gitignore` 里。
+仓库里没有真实聊天记录、账号、令牌或本机路径；示例账号一律是占位符（`private:10001`），测试夹具里的会话 id 统一写成 `session-00000000-…` / `ep-…-00000000-…`。发布前会跑 `node scripts/scan-secrets.mjs` 自检（覆盖账号、会话 id、本机路径、令牌四类）。你自己的 `config.json`、`workbench/.workbench-token` 与 `data/` 都已在 `.gitignore` 里。早期提交中可能残留旧测试数据；当前树已清理，彻底清除需重写历史。
 
 ## License
 

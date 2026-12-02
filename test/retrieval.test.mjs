@@ -48,7 +48,7 @@ test('近 7 天情境命中即停：返回摘要行、不翻原话', () => {
   const dir = mkdir();
   writeEpisodes(dir, [
     {
-      id: 'ep-2026-11-01-9ca88752-25',
+      id: 'ep-2026-11-01-00000000-25',
       day: '2026-11-01',
       atFrom: NOW - 2 * DAY,
       atTo: NOW - 2 * DAY + 3600000,

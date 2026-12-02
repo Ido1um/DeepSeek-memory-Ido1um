@@ -24,6 +24,8 @@ const RULES = [
   { name: '本机工作盘路径', re: /[A-Za-z]:\\(?:work|projects?|dev|code|src)\\[^\s"']+/i },
   { name: '本机绝对路径（正斜杠写法）', re: /[A-Za-z]:\/(?:work program|03生产|Users\/[^\/\s"']+)/i },
   { name: '会话 key 里的真实账号', re: /\b(?:private|group):(\d{5,12})\b/g, allow: (m) => PLACEHOLDER_IDS.has(m[1]) },
+  // 真实 DSH 会话 id：测试夹具统一用 00000000 段，其余一律视为泄露
+  { name: 'DSH 会话 id', re: /\b(?:session-[0-9a-f]{8}(?:-[0-9a-f]{4}){0,3}|ep-\d{4}-\d{2}-\d{2}-[0-9a-f]{8})\b/i, allow: (m) => /-0{8}\b/.test(m[0]) },
   // PNG 文件头/尾（89504e47… / …49454e44）是测试夹具里的图片字节，不是密钥
   { name: '疑似令牌（32+ 位十六进制）', re: /\b[0-9a-f]{32,}\b/i, allow: (m) => /^(?:89504e47|0d0a2db4)/i.test(m[0]) },
   { name: '疑似 API key', re: /\bsk-[A-Za-z0-9_-]{16,}\b/ },
@@ -64,7 +66,7 @@ function isText(file) {
 const hits = [];
 for (const file of walk(ROOT)) {
   const rel = path.relative(ROOT, file).replace(/\\/g, '/');
-  if (rel === 'scripts/scan-secrets.mjs' || rel === 'MANIFEST.json') continue;
+  if (rel === 'scripts/scan-secrets.mjs') continue;
   if (/(^|\/)\.workbench-token$/.test(rel)) {
     hits.push({ rel, line: 0, rule: '工作台令牌文件', sample: rel });
     continue;
