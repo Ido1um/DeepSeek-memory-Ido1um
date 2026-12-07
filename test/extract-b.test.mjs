@@ -51,7 +51,9 @@ test('抽取B：偏好按对象分主题，反话不会被记成正向', () => {
 });
 
 test('抽取B：只有日期 + 动作词才记待办，泛泛的「明天要吃饭」不算', () => {
-  const due = one('周五要交报告');
+  // 不写死「周五」：测试跑在周五当天时，dueAt 会落在今天 0 点被判成过去（时区/日期相关的脆弱断言）。
+  const future = new Date(Date.now() + 3 * 86400e3);
+  const due = one(`${future.getMonth() + 1}月${future.getDate()}日要交报告`);
   assert.equal(due.pattern, 'task');
   assert.equal(due.class, 'task');
   assert.equal(due.task, true);

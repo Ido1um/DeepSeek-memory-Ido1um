@@ -59,7 +59,7 @@ test('行格式：旧事标注、自己写的、锚点、原话', () => {
     tier: 'hard',
     score: 91,
     label: '生日',
-    value: '2007 年 9 月 5 日',
+    value: '1999 年 6 月 18 日',
     expired: true,
     saidAt: Date.parse('2026-11-04T01:00:00Z'),
     author: 'extract',

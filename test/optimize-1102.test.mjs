@@ -93,3 +93,16 @@ test('模型抽取：纯版本词当垃圾值拒绝', () => {
   const fine = validateCandidate({ ...base, value: '三年没坏过' }, { messages, now: Date.now() });
   assert.equal(fine.ok, true, JSON.stringify(fine));
 });
+
+test('在学：不把「聊学习上的事」抽成技能「上的事」', () => {
+  // 2026-11-09 真实数据坑：h-20261109-01496f value=「上的事」、label=在学
+  const junk = extractHardFacts('感觉我和你聊了太多学习上的事，你现在说话变得有点太严肃了');
+  assert.deepEqual(junk, []);
+  assert.deepEqual(extractHardFacts('我在学习上还算自觉'), []);
+  // 真在学的对象仍要保留
+  const ok = extractHardFacts('我在学习量子力学');
+  assert.equal(ok.length, 1);
+  assert.equal(ok[0].key, 'skill');
+  assert.equal(ok[0].value, '量子力学');
+});
+

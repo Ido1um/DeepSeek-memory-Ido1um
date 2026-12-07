@@ -84,8 +84,10 @@ test('materialize：保留 class，老行默认 note', () => {
 test('badHit：累计两次后检索降权（不删除）', () => {
   const dir = tmpDir();
   const now = Date.now();
-  lt.appendEvent(factEvent({ id: 'h-good', sig: 'user:note:good', value: '买牛奶', text: '记住买牛奶', at: now - 100 }), dir);
-  lt.appendEvent(factEvent({ id: 'h-bad', sig: 'user:note:bad', value: '买牛奶', text: '记住买牛奶', at: now - 200 }), dir);
+  lt.appendEvent(factEvent({ id: 'h-good', sig: 'user:note:good', value: '买牛奶', text: '买牛奶', at: now - 200 }), dir);
+  lt.appendEvent(factEvent({ id: 'h-bad', sig: 'user:note:bad', value: '倒牛奶', text: '倒牛奶', at: now - 100 }), dir);
+  const before = search({ query: '牛奶', dir, scoring: { mode: 'write' } });
+  assert.deepEqual(before.map(row => row.id), ['h-bad','h-good']);
   lt.appendEvent({ ev: 'badHit', id: 'h-bad', at: now }, dir);
   lt.appendEvent({ ev: 'badHit', id: 'h-bad', at: now }, dir);
 
@@ -94,7 +96,7 @@ test('badHit：累计两次后检索降权（不删除）', () => {
   const good = out.find((r) => r.id === 'h-good');
   assert.equal(bad.badHits, 2);
   assert.equal(bad.status, 'active'); // 只是降权，不删
-  assert.ok(out.indexOf(good) < out.indexOf(bad), '被误召回两次的应排在后面');
+  assert.ok(good && out.indexOf(good) < out.indexOf(bad), '被误召回两次的应排在后面');
 });
 
 test('事实卡：event 类不进卡', () => {

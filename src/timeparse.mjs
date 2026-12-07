@@ -47,6 +47,19 @@ function parts(ms) {
 
 function toMs(y, m, d, hh = 0, mm = 0) { return Date.UTC(y, m - 1, d, hh, mm, 0, 0) - TZ_OFFSET_MS; }
 function startOfDay(ms) { const p = parts(ms); return toMs(p.y, p.m, p.d); }
+
+// 不带年的「M 月 D 日」怎么定年份：
+//   - 今年还没到的、或刚过去不久（≤180 天）的，就按今年算；
+//   - 只有过去太久的（多半是去年说过、今年又提起）才顺延到明年。
+// 教训（2026-11-05）：11-05 说「这学期 8 月 31 号开始」，按旧的「不带年且已过就明年」
+// 被算成 2027-08-31，还因此生成了一条假待办。
+const ROLL_PAST_DAYS = 180;
+export function resolveMonthDay(month, day, refMs) {
+  const p = parts(refMs);
+  const cand = toMs(p.y, month, day);
+  const pastDays = (startOfDay(refMs) - cand) / DAY_MS;
+  return pastDays > ROLL_PAST_DAYS ? p.y + 1 : p.y;
+}
 function addDays(ms, n) { return ms + n * DAY_MS; }
 function endOfDay(ms) { return startOfDay(addDays(ms, 1)) - 60000; } // 当天 23:59
 function nextMorning(ms) { return startOfDay(addDays(ms, 1)) + 6 * 3600e3; } // 次日 06:00
@@ -117,16 +130,14 @@ export function parseTime(text = '', opts = {}) {
     if (ok) return finish([withWho(`${y}-${pad(mo)}-${pad(da)}`, m[0].trim(), 1)], 1, m[0].trim());
   }
 
-  // 2) N 月 N 日（不写年：一般就是今年；明确说「明年」才 +1）
+  // 2) N 月 N 日（不写年：同一年里过去不久的月日就按今年算；只有过去太久的才当作明年）
   m = src.match(SHORT_DATE_RE);
   if (m) {
     const mo = Number(m[1]); const da = Number(m[2]);
     if (mo >= 1 && mo <= 12 && da >= 1 && da <= 31) {
-      const p = parts(refMs);
-      let y = p.y;
-      const candThis = toMs(y, mo, da);
-      if (candThis < startOfDay(refMs) - 7 * DAY_MS && /明年/.test(src)) y += 1;
-      const conf = /明年/.test(src) ? 1 : 0.8;
+      const explicitNext = /明年/.test(src);
+      let y = explicitNext ? parts(refMs).y + 1 : resolveMonthDay(mo, da, refMs);
+      const conf = explicitNext ? 1 : 0.8;
       return finish([withWho(`${y}-${pad(mo)}-${pad(da)}`, m[0].trim(), conf)], conf, m[0].trim());
     }
   }
@@ -185,7 +196,7 @@ export function parseTime(text = '', opts = {}) {
 }
 
 
-/** 生日：把「2007 年 9 月 5 日」「3月15日」「11-02」解析成结构化字段。
+/** 生日：把「1999 年 6 月 18 日」「3月15日」「11-02」解析成结构化字段。
  *  年份可选：只写月日时 y=0，按每年重复处理（key 为 MM-DD）。
  *  @returns {{y:number,m:number,d:number,key:string,yearly:true,phrase:string}|null}
  */
@@ -227,6 +238,75 @@ export function birthdayWho(text = '', about = '') {
 /** 过期判断：validUntil 过了就是旧事（历史事件本身也这样处理）。 */
 export function isExpired(validUntil, now = Date.now()) {
   return Number(validUntil) > 0 && Number(now) > Number(validUntil);
+}
+
+/**
+ * 本地日序号（+08）。按「日历日」而不是 24 小时算间隔：
+ * 11-07 22:30 看 11-09 09:00 是「后天」，不是「明天」（差 34.5 小时若按 round 会变 1 天）。
+ */
+export function dayNumber(ms) {
+  const p = parts(ms);
+  return Math.floor(Date.UTC(p.y, p.m - 1, p.d) / DAY_MS);
+}
+
+/** 到期日相对今天的日历天数：今天 0、明天 1、后天 2、昨天 -1。 */
+export function calendarDaysUntil(dueMs, nowMs = Date.now()) {
+  return dayNumber(dueMs) - dayNumber(nowMs);
+}
+
+/** 日历天数 → 统一说法。召回与待办工具共用，避免同一天出现两种口径。 */
+export function dueWording(days) {
+  const n = Number(days) || 0;
+  if (n < 0) return `已过期 ${-n} 天`;
+  if (n === 0) return '今天';
+  if (n === 1) return '明天';
+  if (n === 2) return '后天';
+  return `还有 ${n} 天`;
+}
+
+const REL_ANNOTATE_RE = /(大后天|后天|明天早上|明早|明晚|明天|明日|今天晚上|今晚|今夜|今天|今日|昨晚|昨天|昨日|前天|前晚|(本|这|下|上)周([一二三四五六日天]))/g;
+
+/**
+ * 把「今晚 / 明天 / 上周三」补成带绝对日期的写法：今晚（11-01 晚）、明天（11-02）。
+ *
+ * 为什么需要：事实卡和召回都是「原文照抄」，一句 11-01 说的「今晚打算启动看看」
+ * 放到 11-07 还只写「今晚」，读起来就像今晚——时间感全靠上下文，很容易错。
+ * 只在展示层补日期，不改真源 value（原文要保留，便于回看/引用）。
+ *
+ * 已经带「（MM-DD…）」的不重复补。
+ */
+export function annotateRelativeTime(text = '', refMs = Date.now()) {
+  let out = String(text || '');
+  if (!out || !Number(refMs)) return out;
+  const base = dayNumber(refMs);
+  const stamp = (offset, suffix = '') => {
+    const d = new Date((base + offset) * DAY_MS);
+    return `（${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}${suffix}）`;
+  };
+  const dow = parts(refMs).dow;
+  return out.replace(REL_ANNOTATE_RE, (m, _all, pre, weekCh, offset, full) => {
+    if (full.startsWith('（', offset + m.length)) return m;
+    if (weekCh) {
+      const target = WEEKDAY[weekCh];
+      if (!target) return m;
+      let delta;
+      if (pre === '本' || pre === '这') delta = target - dow;
+      else if (pre === '下') delta = 7 - dow + target;
+      else delta = target - dow - 7;
+      return `${m}${stamp(delta)}`;
+    }
+    if (m === '大后天') return `${m}${stamp(3)}`;
+    if (m === '后天') return `${m}${stamp(2)}`;
+    if (m === '明天早上' || m === '明早') return `${m}${stamp(1, ' 早')}`;
+    if (m === '明晚') return `${m}${stamp(1, ' 晚')}`;
+    if (m === '明天' || m === '明日') return `${m}${stamp(1)}`;
+    if (m === '今天晚上' || m === '今晚' || m === '今夜') return `${m}${stamp(0, ' 晚')}`;
+    if (m === '今天' || m === '今日') return `${m}${stamp(0)}`;
+    if (m === '昨晚') return `${m}${stamp(-1, ' 晚')}`;
+    if (m === '昨天' || m === '昨日') return `${m}${stamp(-1)}`;
+    if (m === '前天' || m === '前晚') return `${m}${stamp(-2)}`;
+    return m;
+  });
 }
 
 export { ymd, startOfDay, endOfDay, nextMorning, toMs, TZ_OFFSET_MS };

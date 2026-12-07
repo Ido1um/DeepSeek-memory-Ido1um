@@ -51,6 +51,9 @@ const OWNER_RE = /用户|我(?!们)|咱|俺|本人/;
 const BOT_RE = /助手|小助手|她|你自己/;
 const DAY_RE = /今天|今早|今晚|明天|明早|后天/;
 
+// 3.1.1 M1：任务/待办问法。命中后不走普通词法检索，改按「带日期的事实」取。
+const TASK_RE = /待办|todo|task|要做|有事|有什么事|需要做|得做|该做|要交|交什么|交啥|什么时候交|截止|deadline|安排|提醒/;
+
 // 纯日期工具（不依赖 schedule.mjs，避免 route 引入 fs）
 const DAY_MS = 86400000;
 function dayKey(ms) {
@@ -61,6 +64,45 @@ function weekdayOfKey(key) {
   if (!key) return 0;
   const ms = Date.parse(key + 'T00:00:00+08:00');
   return ((Math.floor((ms + 8 * 3600 * 1000) / DAY_MS) + 4) % 7 + 7) % 7 || 7;
+}
+function startOfDay(now) {
+  return Date.parse(dayKey(now) + 'T00:00:00+08:00');
+}
+function addDays(ms, n) {
+  return ms + n * DAY_MS;
+}
+
+/**
+ * 任务问法的时间窗。返回 {on,from,to,label}：
+ *   最近/这几天 → 前 3 天 ~ 后 14 天
+ *   这周 → 本周一 ~ 本周日
+ *   下周 → 下周一 ~ 下周日
+ *   这个月/本月 → 当月 1 号 ~ 月末
+ *   没写时间 → 今天 ~ 后 14 天（把过期待办留给调用方按需并入）
+ */
+export function taskWindow(query = '', { now = Date.now() } = {}) {
+  const q = String(query || '');
+  const today = startOfDay(now);
+  const wd = weekdayOfKey(dayKey(now)); // 1=周一 … 7=周日
+  if (/下周|下个?星期/.test(q)) {
+    const monday = addDays(today, 8 - wd);
+    return { on: true, from: monday, to: addDays(monday, 6) + DAY_MS - 1, label: '下周' };
+  }
+  if (/这周|本周|这个星期/.test(q)) {
+    const monday = addDays(today, 1 - wd);
+    return { on: true, from: monday, to: addDays(monday, 6) + DAY_MS - 1, label: '这周' };
+  }
+  if (/这个月|本月|当月/.test(q)) {
+    const d = new Date(now + 8 * 3600 * 1000);
+    const first = Date.parse(`${d.getUTCFullYear()}-${String(d.getUTCMonth() + 1).padStart(2, '0')}-01T00:00:00+08:00`);
+    const next = new Date(Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1));
+    const nextFirst = Date.parse(`${next.getUTCFullYear()}-${String(next.getUTCMonth() + 1).padStart(2, '0')}-01T00:00:00+08:00`);
+    return { on: true, from: first, to: nextFirst - 1, label: '这个月' };
+  }
+  if (/最近|这几天|这两天/.test(q)) {
+    return { on: true, from: addDays(today, -3), to: addDays(today, 14) + DAY_MS - 1, label: '最近' };
+  }
+  return { on: true, from: today, to: addDays(today, 14) + DAY_MS - 1, label: '未来两周' };
 }
 
 /** 中文二元组切词（与 scoring-runner 的 tokensOf 同源，这里只做「问法里出现了哪些词」）。 */
@@ -94,9 +136,18 @@ export function routeQuery(query = '', { now = Date.now() } = {}) {
   else if (BOT_RE.test(q)) who = 'bot';
   // 科目维度：问「408 / 832 / 数一」时，命中 fact.subjects 的条目要排前面。
   const subjects = [...new Set((q.match(/\b(408|832|301|101|201)\b/g) || []).concat(/数一/.test(q) ? ['数一'] : []))];
-  // 课表维度：问「明天/今天 有课吗」时，把相对日期解析成具体哪一天、周几。
+  // 课表维度：问「明天/今天 有课吗」「周五的课」时，解析成具体哪一天、周几。
   let day = '';
-  if (DAY_RE.test(q)) {
+  const wdMatch = q.match(/(?:周|星期|礼拜)([一二三四五六日天1-7])/);
+  if (wdMatch) {
+    const map = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 7, 天: 7, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7 };
+    const target = map[wdMatch[1]] || 0;
+    if (target) {
+      const todayWd = weekdayOfKey(dayKey(now));
+      const delta = (target - todayWd + 7) % 7;
+      day = dayKey(now + delta * DAY_MS);
+    }
+  } else if (DAY_RE.test(q)) {
     if (/后天/.test(q)) day = dayKey(now + 2 * DAY_MS);
     else if (/明天|明早/.test(q)) day = dayKey(now + DAY_MS);
     else day = dayKey(now);
@@ -110,7 +161,9 @@ export function routeQuery(query = '', { now = Date.now() } = {}) {
     who,
     day,
     weekday: day ? weekdayOfKey(day) : 0,
-    schedule: /课表|有课|什么课|哪节课|上课|几点的课|第几周/.test(q),
+    schedule: /课表|有课|什么课|哪节课|上课|几点的课|第几周|课什么时候|什么时候有课/.test(q),
+    // 3.1.1 M1：待办/任务问法。task=true 时检索改按 task/dueAt 取，不靠词法。
+    task: TASK_RE.test(q) ? taskWindow(q, { now }) : { on: false, from: 0, to: 0, label: '' },
     firstPerson: /^我|我记得|我当时|我说过/.test(q)
   };
 }

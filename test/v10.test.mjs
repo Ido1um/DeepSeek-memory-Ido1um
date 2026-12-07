@@ -262,16 +262,17 @@ test('v10.2：retrieved 事件记录 cue（场景/时段/情绪线索），没�
   assert.equal(lt.readEvents(dirOff).rows.filter((r) => r.ev === 'retrieved').length, 0);
 });
 
-// ── 6. 入站：开启才写属性字段 ─────────────────────────────────────────────
-test('v10：开启时 fact 事件带 emo/rel/scene/fragments，关闭时不带', (t) => {
+// ── 6. 入站：3.1.2 R3 起不再派生属性字段 ─────────────────────────────────
+test('R3：入站 fact 不再带 emo/rel/scene/fragments（v10 开关打开也不写）', (t) => {
   const dirOn = tmp(t);
   writeV10(dirOn, { enabled: true });
   recordInbound({ key: 'private:1', text: '我妈生日是十一月二号', ts: NOW, scoring: { mode: 'write' }, dir: dirOn });
   const on = lt.readEvents(dirOn).rows.find((r) => r.ev === 'fact');
   assert.ok(on, '应抽出一条硬事实');
-  assert.equal(typeof on.emo, 'number');
-  assert.ok(Array.isArray(on.scene));
-  assert.ok(Array.isArray(on.fragments));
+  assert.equal('emo' in on, false);
+  assert.equal('rel' in on, false);
+  assert.equal('scene' in on, false);
+  assert.equal('fragments' in on, false);
 
   const dirOff = tmp(t);
   recordInbound({ key: 'private:1', text: '我妈生日是十一月二号', ts: NOW, scoring: { mode: 'write' }, dir: dirOff });
@@ -478,6 +479,7 @@ test('v10.6：摘要注入一行的长度上限包含前缀', (t) => {
 
 test('v10.6：摘要放太久不再冒充近况', (t) => {
   const dir = tmp(t);
+  t.mock.method(Date, 'now', () => NOW);
   const cfg = v10.normalizeV10({ enabled: true, toneSummary: true });
   v10.writeToneSummary(dir, '最近 7 天聊得多，情绪偏沉（2/3）', { now: NOW });
   const file = v10.toneSummaryPath(dir);

@@ -1,12 +1,14 @@
 // 7 天滚动记忆的离线自测（不连 DSH、不发 QQ）。
 //
-// 用法：node scripts/test-memory.mjs
+// 用法：node --test vendor/memory/test/memory.test.mjs
+// 每个场景使用独立的临时目录，配置只包含合成 owner。
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
+import { after } from 'node:test';
 
 import {
   archiveOld,
@@ -37,7 +39,22 @@ import {
 } from '../src/store.mjs';
 import { extractProfileFallback } from '../src/digest.mjs';
 
-const KEY = 'private:10001';
+const OWNER = '12345';
+const KEY = `private:${OWNER}`;
+const LOG_STEM = `private_${OWNER}`;
+const fixtureDir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-memory-test-'));
+const originalConfig = process.env.QQ_MEMORY_CONFIG;
+const originalDir = process.env.QQ_MEMORY_DIR;
+const fixtureConfig = path.join(fixtureDir, 'owner.json');
+fs.writeFileSync(fixtureConfig, JSON.stringify({ ownerQQ: OWNER }), 'utf8');
+process.env.QQ_MEMORY_CONFIG = fixtureConfig;
+after(() => {
+  if (originalConfig === undefined) delete process.env.QQ_MEMORY_CONFIG;
+  else process.env.QQ_MEMORY_CONFIG = originalConfig;
+  if (originalDir === undefined) delete process.env.QQ_MEMORY_DIR;
+  else process.env.QQ_MEMORY_DIR = originalDir;
+  fs.rmSync(fixtureDir, { recursive: true, force: true });
+});
 const results = [];
 let failed = 0;
 
@@ -52,7 +69,7 @@ function scenario(name, fn) {
 }
 
 function tmpDir() {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qq-memory-test-'));
+  const dir = fs.mkdtempSync(path.join(fixtureDir, 'scenario-'));
   process.env.QQ_MEMORY_DIR = dir;
   return dir;
 }
@@ -199,7 +216,7 @@ scenario('轮转：markRotation 计数 + 新会话继承', () => {
 scenario('交接：buildHandover 生成摘要并可写 digest', () => {
   const root = tmpDir();
   const now = Date.now();
-  recordIncoming({ key: KEY, text: '以后都只保留私聊 10001，不要改白名单', sender: '用户', time: now - 3600_000 });
+  recordIncoming({ key: KEY, text: '白名单只保留测试账号，其他账号需要确认', sender: '用户', time: now - 3600_000 });
   recordIncoming({ key: KEY, text: '今天好累，聊天好无聊', sender: '用户', time: now - 1800_000 });
   recordOutgoing({ key: KEY, text: '唔……那人家陪用户聊', time: now - 1700_000 });
   const text = buildHandover(KEY);
@@ -239,13 +256,13 @@ scenario('交接：set → peek → clear/restore，消费后 24h 内可恢复',
 // ── 5. 归档 ──────────────────────────────────────────────────────────────────
 scenario('归档：超保留期的 hot 日文件移到 raw/archive/YYYY-MM', () => {
   const root = tmpDir();
-  const oldFile = path.join(root, 'raw', 'hot', '2020-01-01', 'private_10001.jsonl');
+  const oldFile = path.join(root, 'raw', 'hot', '2020-01-01', `${LOG_STEM}.jsonl`);
   fs.mkdirSync(path.dirname(oldFile), { recursive: true });
   fs.writeFileSync(oldFile, `${JSON.stringify({ ts: '2020-01-01T10:00:00.000Z', key: KEY, role: 'user', text: '很旧的对话' })}\n`, 'utf8');
   const moved = archiveOld();
   assert.equal(moved, 1, `应移动 1 个文件，实际 ${moved}`);
   assert.equal(fs.existsSync(oldFile), false, '原热文件应已移走');
-  const target = path.join(root, 'raw', 'archive', '2020-01', 'private_10001-2020-01-01.jsonl');
+  const target = path.join(root, 'raw', 'archive', '2020-01', `${LOG_STEM}-2020-01-01.jsonl`);
   assert.ok(fs.existsSync(target), '归档目标应存在');
   // 归档后的原文仍可检索
   assert.equal(searchMessages({ key: KEY, query: '很旧的对话' }).length, 1);
@@ -278,7 +295,7 @@ scenario('归档：窗口外的日目录移走，窗口内的留下', () => {
   const root = tmpDir();
   const now = new Date(2026, 9, 26, 12, 0, 0).getTime();
   const mk = (day) => {
-    const file = path.join(root, 'raw', 'hot', day, 'private_10001.jsonl');
+    const file = path.join(root, 'raw', 'hot', day, `${LOG_STEM}.jsonl`);
     fs.mkdirSync(path.dirname(file), { recursive: true });
     fs.writeFileSync(file, `${JSON.stringify({ ts: `${day}T10:00:00.000Z`, key: KEY, role: 'user', text: `记录 ${day}` })}\n`, 'utf8');
     return file;
@@ -289,17 +306,17 @@ scenario('归档：窗口外的日目录移走，窗口内的留下', () => {
   assert.equal(moved, 1, `应只移动窗口外 1 个文件，实际 ${moved}`);
   assert.equal(fs.existsSync(outside), false, '窗口外日目录应已移走');
   assert.ok(fs.existsSync(inside), '窗口内（含 startDay 当天）必须保留');
-  assert.ok(fs.existsSync(path.join(root, 'raw', 'archive', '2026-10', 'private_10001-2026-10-18.jsonl')));
+  assert.ok(fs.existsSync(path.join(root, 'raw', 'archive', '2026-10', `${LOG_STEM}-2026-10-18.jsonl`)));
 });
 
 scenario('事实卡：写入/读取/渲染，每个会话只注入一次', () => {
   tmpDir();
-  const chars = writeProfile('- 用户叫小助手「小助手」\n- 用户生日 3 月 15 日');
+  const chars = writeProfile('- 用户偏好纸质笔记\n- 用户喜欢蓝色书签');
   assert.ok(chars > 0, '写入应返回字数');
-  assert.ok(readProfile().includes('小助手'));
+  assert.ok(readProfile().includes('蓝色书签'));
   const card = renderProfileCard();
   assert.ok(card.includes('【长期记忆（事实卡）】'), card);
-  assert.ok(card.includes('小助手'), card);
+  assert.ok(card.includes('蓝色书签'), card);
   assert.equal(profileInjectedFor('session-x'), false);
   markProfileInjected('session-x');
   assert.equal(profileInjectedFor('session-x'), true);
@@ -309,7 +326,7 @@ scenario('事实卡：写入/读取/渲染，每个会话只注入一次', () =>
 
 scenario('事实卡兜底：模型不可用时从原文提取并合并旧卡', () => {
   tmpDir();
-  const transcript = '[2026-10-26] 用户：我的生日是 3 月 15 日，记住\n[2026-10-26] 小助手：唔……人家记住了\n[2026-10-26] 用户：明天想吃米饭';
+  const transcript = '[2026-10-26] 用户：我的生日是 4 月 31 日，仅供测试\n[2026-10-26] 助手：收到\n[2026-10-26] 用户：明天想吃米饭';
   const text = extractProfileFallback({ previousProfile: '- 用户称呼：用户', transcript, maxChars: 300 });
   assert.ok(text.includes('生日'), text);
   assert.ok(text.includes('- 用户称呼：用户'), '旧卡条目应保留');
@@ -353,7 +370,7 @@ scenario('持久化：重启后的去重（跨进程同 messageId 不写第二�
   assert.equal(out.ok, false, '新进程读到落盘 recentIds 后不应重复写入');
   const hotDir = path.join(root, 'raw', 'hot');
   const day = fs.readdirSync(hotDir)[0];
-  const lines = fs.readFileSync(path.join(hotDir, day, 'private_10001.jsonl'), 'utf8').trim().split('\n');
+  const lines = fs.readFileSync(path.join(hotDir, day, `${LOG_STEM}.jsonl`), 'utf8').trim().split('\n');
   assert.equal(lines.length, 1, `只应有 1 行，实际 ${lines.length}`);
 });
 

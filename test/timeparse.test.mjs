@@ -45,7 +45,7 @@ test('周末 = 最近的周六', () => {
 test('显式日期：2026-11-09 / 11月9日 / 2017年9月5日', () => {
   assert.equal(at('2026-11-09 交报告').dates[0].date, '2026-11-09');
   assert.equal(at('11月9日交报告').dates[0].date, '2026-11-09');
-  assert.equal(at('2007年9月5日生').dates[0].date, '2007-09-05');
+  assert.equal(at('1999年6月18日生').dates[0].date, '1999-06-18');
 });
 
 test('N 天后 / 还有 3 天', () => {
@@ -95,7 +95,7 @@ test('没有参考时间不崩，按现在算并标低置信', () => {
 });
 
 test('生日：能解析年/月/日与只写月日两种写法', () => {
-  assert.deepEqual(parseBirthday('用户 2007 年 9 月 5 日生'), { y: 2007, m: 9, d: 5, key: '09-05', yearly: true, phrase: '2007年9月5日' });
+  assert.deepEqual(parseBirthday('用户 1999 年 6 月 18 日生'), { y: 1999, m: 6, d: 18, key: '06-18', yearly: true, phrase: '1999年6月18日' });
   const md = parseBirthday('助手生日是3月15日');
   assert.equal(md.y, 0);
   assert.equal(md.key, '03-15');
@@ -104,7 +104,7 @@ test('生日：能解析年/月/日与只写月日两种写法', () => {
 });
 
 test('生日：who 看句子主语，不看 about', () => {
-  assert.equal(birthdayWho('用户 2007 年 9 月 5 日生', 'bot'), 'owner');
+  assert.equal(birthdayWho('用户 1999 年 6 月 18 日生', 'bot'), 'owner');
   assert.equal(birthdayWho('助手生日是3月15日', 'user'), 'bot');
   assert.equal(birthdayWho('3 月 15 日小助手生日，用户答应饭管够', 'user'), 'bot');
 });

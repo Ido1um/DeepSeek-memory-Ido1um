@@ -86,7 +86,7 @@ test('composePrompt：事实卡 + 交接都拼进去，commit 后只消费一次
   const sid = seedLog();
   store.writeProfile('- 用户喜欢擂饭\n- 用户希望叫小助手我');
   store.setHandover(KEY, '【7 天记忆交接】上一段聊了擂饭', { reason: 'age', sessionId: sid });
-  const host = createNullHost();
+  const host = createNullHost({ ownerKey: KEY });
   const engine = createMemoryEngine({ host });
 
   const first = engine.composePrompt(KEY, 'session-new', '在吗');

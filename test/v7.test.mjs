@@ -142,13 +142,16 @@ test('policy：deny > 白名单 > 暂停 > 显式 > 默认', (t) => {
   const dir = mkTmp();
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const now = Date.now();
-  assert.equal(policy.resolveState(KEY, { config: {}, now }).state, 'full');
-  assert.equal(policy.resolveState(KEY, { config: { defaultRecord: false }, now }).state, 'off');
-  assert.equal(policy.resolveState(KEY, { config: { allowKeys: ['group:1'] }, now }).state, 'off');
-  assert.equal(policy.resolveState(KEY, { config: { allowKeys: [KEY] }, now }).state, 'full');
-  assert.equal(policy.resolveState(KEY, { config: { denyKeys: [KEY], allowKeys: [KEY] }, now }).state, 'off');
+  const owner = { ownerKey: KEY, now };
+  assert.equal(policy.resolveState(KEY, owner).state, 'full');
+  assert.equal(policy.resolveState('private:999', owner).state, 'chat');
+  assert.equal(policy.resolveState('group:1', owner).state, 'off');
+  assert.equal(policy.resolveState(KEY, { ...owner, config: { defaultRecord: false } }).state, 'off');
+  assert.equal(policy.resolveState(KEY, { ...owner, config: { allowKeys: ['group:1'] } }).state, 'off');
+  assert.equal(policy.resolveState(KEY, { ...owner, config: { allowKeys: [KEY] } }).state, 'full');
+  assert.equal(policy.resolveState(KEY, { ...owner, config: { denyKeys: [KEY], allowKeys: [KEY] } }).state, 'off');
   // 工作台把 keys 写成字符串
-  assert.equal(policy.resolveState(KEY, { config: { keys: { [KEY]: 'log' } }, now }).state, 'log');
+  assert.equal(policy.resolveState(KEY, { ...owner, config: { keys: { [KEY]: 'log' } } }).state, 'chat');
   // state/policy.json 覆盖 config
   policy.setKeyState(dir, KEY, 'off', { now });
   assert.equal(policy.resolveState(KEY, { config: {}, state: policy.readPolicyState(dir), now }).state, 'off');
@@ -169,9 +172,10 @@ test('policy：暂停到期自动恢复', (t) => {
 });
 
 test('policy：三态能力', () => {
-  assert.deepEqual(policy.capabilities('off'), { record: false, inject: false, rotate: false });
-  assert.deepEqual(policy.capabilities('log'), { record: true, inject: false, rotate: false });
-  assert.deepEqual(policy.capabilities('full'), { record: true, inject: true, rotate: true });
+  assert.deepEqual(policy.capabilities('off'), { record: false, inject: false, facts: false, rotate: false });
+  assert.deepEqual(policy.capabilities('chat'), { record: true, inject: true, facts: false, rotate: true });
+  assert.deepEqual(policy.capabilities('log'), policy.capabilities('chat'));
+  assert.deepEqual(policy.capabilities('full'), { record: true, inject: true, facts: true, rotate: true });
 });
 
 // ── card ─────────────────────────────────────────────────────────────────
@@ -225,7 +229,7 @@ test('doctor：健康目录全过，坏行会被指出', (t) => {
   seedTokenLog(dir, 's-doc', 50000);
   card.writeCard(dir, card.buildCard([factEvent()], { maxChars: 1500 }).text);
   card.writeCard(dir, card.buildCard([factEvent()], { maxChars: 1500 }).text);
-  const ok = doctor.checkDataDir(dir, { config: { rotation: { contextWindowTokens: 100000 } } });
+  const ok = doctor.checkDataDir(dir, { config: { policy: { keys: { [KEY]: 'full' } }, rotation: { contextWindowTokens: 100000 } } });
   assert.equal(ok.ok, true, `失败项：${ok.failed.join(',')}`);
   assert.ok(ok.checks.some((c) => c.name === '长期库可解析'));
   assert.ok(ok.checks.some((c) => c.name === '事实卡有备份'));

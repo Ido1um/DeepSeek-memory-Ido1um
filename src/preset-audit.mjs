@@ -5,6 +5,7 @@
 // 这里只读文件、不修改任何配置，给工作台「折叠检测」和 doctor 共用。
 import fs from 'node:fs';
 import path from 'node:path';
+import { defaultBridgeDir } from './local-paths.mjs';
 
 export const DEFAULT_PRESET_BASE = process.env.MEMORY_PRESET_BASE || '';
 

@@ -10,6 +10,7 @@
 
 import { readEpisodes } from './episode.mjs';
 import { routeQuery, routeScore } from './route.mjs';
+import { annotateRelativeTime, calendarDaysUntil, dueWording } from './timeparse.mjs';
 import { readTurns } from './window.mjs';
 
 export const TIER_LABEL = { hard: '硬事实', long: '长期', general: '一般', temp: '临时' };
@@ -82,7 +83,10 @@ export function anchorText(anchor) {
   const turns = anchor.turnTo && anchor.turnTo !== anchor.turnFrom
     ? `${anchor.turnFrom}–${anchor.turnTo}`
     : String(anchor.turnFrom);
-  return `窗口 ${day ? day + ' ' : ''}轮 ${turns}（${shortSid(anchor.sessionId)}）`;
+  const window = `窗口 ${day ? day + ' ' : ''}轮 ${turns}（${shortSid(anchor.sessionId)}）`;
+  if (!anchor.episodeId) return window;
+  if (anchor.turnTo < anchor.turnFrom) return `情境 #${anchor.episodeId}`;
+  return `${window} · 情境 #${anchor.episodeId}`;
 }
 
 /** 空结果时解释「我按什么找的」。 */
@@ -125,14 +129,24 @@ export function diagnoseRecall({ query = '', facts = [], now = Date.now(), limit
 }
 
 export function valueOf(fact, max = 120) {
-  return String(fact?.value || fact?.text || '').replace(/\s+/g, ' ').slice(0, max);
+  return String((fact?.lastRewriteAt && fact?.text) || fact?.value || fact?.text || '').replace(/\s+/g, ' ').slice(0, max);
+}
+
+/** 3.1.1 M3：待办的到期日文本——按「日历日」算：「（11-09 到期 · 后天）」「（11-07 已过期 1 天）」。 */
+export function dueText(fact, now = Date.now()) {
+  const dueAt = Number(fact?.dueAt) || 0;
+  if (!fact?.task || !dueAt) return '';
+  const day = dayOf(dueAt);
+  const days = calendarDaysUntil(dueAt, now);
+  if (days < 0) return `（${day} ${dueWording(days)}）`;
+  return `（${day} 到期 · ${dueWording(days)}）`;
 }
 
 /** 这一轮当时带的图片引用（只给 sha1 前 8 位，取原图用 qq_memory_photo）。 */
 export function mediaAt(dir, anchor) {
   if (!dir || !anchor?.sessionId || !anchor.turnFrom) return [];
   try {
-    const rows = readTurns(String(dir), String(anchor.sessionId), { limit: 500 });
+    const rows = readTurns(String(dir), String(anchor.sessionId));
     const row = rows.find((r) => Number(r?.turn) === Number(anchor.turnFrom))
       || rows.find((r) => Number(r?.turn) >= Number(anchor.turnFrom) && Number(r?.turn) <= Number(anchor.turnTo || anchor.turnFrom));
     return Array.isArray(row?.mediaRefs) ? row.mediaRefs : (Array.isArray(row?.media) ? row.media : []);
@@ -149,14 +163,15 @@ function mediaHintOf(media) {
   return ` 📎 有图${more}（sha1 ${String(first.sha1).slice(0, 8)}…，可用 qq_memory_photo 看）`;
 }
 
-export function rowLine(fact, { eps = null, maxValue = 120, media = [] } = {}) {
+export function rowLine(fact, { eps = null, maxValue = 120, media = [], now = Date.now() } = {}) {
   const tier = TIER_LABEL[fact.tier] || fact.tier || '';
-  const label = fact.label ? `${fact.label}：` : '';
-  const value = valueOf(fact, maxValue);
+  const label = fact.task ? '待办：' : (fact.label ? `${fact.label}：` : '');
+  const value = annotateRelativeTime(valueOf(fact, maxValue), Number(fact.saidAt) || Number(fact.createdAt) || 0);
   const when = fact.expired ? `（旧事 · ${dayOf(fact.saidAt || fact.at)}）` : '';
+  const due = dueText(fact, now);
   const anchor = anchorOf(fact, eps);
   const tail = anchor ? ` ⟵ ${anchorText(anchor)}` : '';
-  const head = `· [${tier} ${Math.round(Number(fact.score) || 0)}] ${authorTag(fact)}${label}${value}${when}${tail}${mediaHintOf(media)}`;
+  const head = `· [${tier} ${Math.round(Number(fact.score) || 0)}] ${authorTag(fact)}${label}${value}${when}${due}${tail}${mediaHintOf(media)}`;
   const feel = String(fact.feel || '').replace(/\s+/g, ' ').slice(0, 40);
   if (feel) return `${head}\n  └ 我当时：${feel}`;
   const quote = String(fact.quote || '').replace(/\s+/g, ' ').slice(0, 40);
@@ -186,17 +201,26 @@ export function formatRecallBody(rows = [], { eps = null, dir = '' } = {}) {
 
 export function emptyRecallText({ query = '', diag, limitWords = 3 } = {}) {
   const q = String(query || '').trim();
+  // 3.1.1 M3：问的是待办时，别说「没有记录」，要说「没有带日期的待办」。
+  const taskMode = Boolean(diag?.route?.task?.on);
   const lines = [
-    `长期库没有${q ? `「${q}」的` : ''}直接记录（现有 ${diag.activeTotal} 条有效事实）。`
+    taskMode
+      ? `没找到${diag.route.task.label ? `「${diag.route.task.label}」` : ''}带日期的待办（现有 ${diag.activeTotal} 条有效事实）。`
+      : `长期库没有${q ? `「${q}」的` : ''}直接记录（现有 ${diag.activeTotal} 条有效事实）。`
   ];
   if (diag.routeLine) lines.push(diag.routeLine + '。');
+  if (taskMode) {
+    lines.push('我只会把「写了具体日期」的事当待办；没日期的只能当普通记录。');
+  }
   if (diag.expired.length) {
     lines.push(`- 有 ${diag.expired.length} 条相关但已过期：` + diag.expired.map((it) => `${it.when}「${valueOf(it.fact, 40)}」`).join('；') + '（可以当旧事说，别当现在）。');
   }
   if (diag.near.length) {
     lines.push(`- 另有 ${diag.near.length} 条只是词面相近：` + diag.near.map((f) => `「${valueOf(f, 24)}」`).join('；') + '（不够确定，别硬认）。');
   }
-  lines.push(`还能怎么找：① 换更具体或同义的说法（比如把「${q || '那件事' }」拆成「谁 + 什么 + 什么时候」）；② 用 qq_memory_search 翻聊天原文；③ 记得大约哪一轮就用 qq_memory_window(sessionId, turnFrom, turnTo) 展开当时窗口。`);
+  lines.push(taskMode
+    ? '还能怎么找：① 换一种问法（比如「下周要交什么」「最近有什么事」）；② 用 qq_memory_search 翻聊天原文确认有没有说过日期；③ 如果你其实说过时间，我可以把那条补成带日期的待办。'
+    : `还能怎么找：① 换更具体或同义的说法（比如把「${q || '那件事' }」拆成「谁 + 什么 + 什么时候」）；② 用 qq_memory_search 翻聊天原文；③ 记得大约哪一轮就用 qq_memory_window(sessionId, turnFrom, turnTo) 展开当时窗口。`);
   if (limitWords && diag.near.length + diag.expired.length === 0) {
     lines.push('如果确实没记过，就直接说没记过，不要编。');
   }

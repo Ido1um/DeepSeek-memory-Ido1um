@@ -10,6 +10,8 @@
 //   · 时刻      （上午|早上|中午|下午|晚上|夜里）N点(半|:MM)  —— 不写时刻默认 09:00
 // 解析不出就返回 null（调用方保持原样，不要瞎猜）。
 
+import { resolveMonthDay } from './timeparse.mjs';
+
 const WEEKDAY = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 7, 天: 7, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7 };
 
 const pad = (n) => String(n).padStart(2, '0');
@@ -79,15 +81,11 @@ export function parseDue(text, now = Date.now()) {
     phrase = m[0].trim();
   }
   if (month && month >= 1 && month <= 12 && day && day >= 1 && day <= 31) {
-    const y = year || today.getFullYear();
-    let cand = new Date(y, month - 1, day);
+    const nextYear = !year && /明年/.test(s);
+    const y = year || (nextYear ? today.getFullYear() + 1 : resolveMonthDay(month, day, now));
+    const cand = new Date(y, month - 1, day);
     // JS 会把 2 月 30 日「顺延」成 3 月 2 日：这种不存在的日期宁可解不出，也不要瞎猜。
     if (cand.getFullYear() !== y || cand.getMonth() !== month - 1 || cand.getDate() !== day) return null;
-    if (!year && cand < today) {
-      const ny = y + 1;
-      const nc = new Date(ny, month - 1, day);
-      if (nc.getFullYear() === ny && nc.getMonth() === month - 1 && nc.getDate() === day) cand = nc;
-    }
     const t = applyTime(cand, s);
     return { due: ymd(cand), dueAt: t.at.getTime(), phrase, hasTime: t.hasTime, source: 'date' };
   }

@@ -7,6 +7,7 @@
 // 任何失败都返回 { ok:false }，调用方永远能降级，不抛异常。
 import fs from 'node:fs';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { loadSearchConfig, resolveSearchApiKey, memorySection, DEFAULT_DIR } from './config.mjs';
 
 // 记忆侧用量：与聊天共用同一份 logs/ 目录，但单独一个文件，便于把「聊天花销」和「记忆花销」拆开。
@@ -22,7 +23,7 @@ function usageFile() {
   return path.join(dir || DEFAULT_DIR, 'logs', 'memory-usage.jsonl');
 }
 
-export function recordUsage({ caller = 'model', model = '', ok = false, usage = null, ms = 0, error = '' } = {}) {
+export function recordUsage({ caller = 'model', model = '', ok = false, usage = null, ms = 0, error = '', attempts = 1 } = {}) {
   try {
     const file = usageFile();
     fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -35,6 +36,7 @@ export function recordUsage({ caller = 'model', model = '', ok = false, usage = 
       ok,
       ms,
       error: error ? String(error).slice(0, 160) : undefined,
+      ...(attempts > 1 ? { attempts } : {}),
       usage: {
         input_tokens: Number(u.input_tokens) || 0,
         output_tokens: Number(u.output_tokens) || 0,
@@ -46,6 +48,17 @@ export function recordUsage({ caller = 'model', model = '', ok = false, usage = 
   } catch {
     /* 记账失败不能影响记忆本身 */
   }
+}
+
+const REVIEW_CALLERS = new Set(['semantic-mention', 'nightly-review-rewrite', 'nightly-review-equivalence',
+  'daily-review-assess', 'daily-review-verify', 'daily-review-link', 'daily-review-gap', 'daily-review-gap-verify']);
+const RETRYABLE_CONNECT_CODES = new Set(['ECONNREFUSED', 'ENETUNREACH', 'EHOSTUNREACH', 'EAI_AGAIN', 'UND_ERR_CONNECT_TIMEOUT']);
+const REPORTABLE_CODES = new Set([...RETRYABLE_CONNECT_CODES, 'ECONNRESET', 'ENOTFOUND', 'ETIMEDOUT', 'UND_ERR_SOCKET', 'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE']);
+
+function transportCode(error) {
+  const alternatives = Array.isArray(error?.cause?.errors) ? error.cause.errors : [];
+  const possible = [error?.cause?.code, error?.code, ...alternatives.map((item) => item?.code)];
+  return possible.find((code) => REPORTABLE_CODES.has(code));
 }
 
 export const DEFAULT_MODEL_BASE_URL = 'https://api.deepseek.com/anthropic/v1';
@@ -71,13 +84,16 @@ export async function requestModel({
   const { key: apiKey, source } = resolveSearchApiKey(searchConfig);
   if (!apiKey) return { ok: false, error: '没有可用的 DeepSeek API key（config.webSearch.apiKey / DEEPSEEK_API_KEY / DSH 凭据）' };
 
+  const review = REVIEW_CALLERS.has(caller);
+  const selectedModel = String(model || searchConfig.model || '');
+  let attempts = 1;
   const baseURL = String(searchConfig.baseURL || DEFAULT_MODEL_BASE_URL).replace(/\/+$/, '');
   const budget = Math.min(4000, Math.max(300, Number(maxChars) || DEFAULT_MAX_OUTPUT_CHARS));
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), Math.max(5000, Number(timeoutMs) || DEFAULT_TIMEOUT_MS));
   try {
     const payload = {
-      model: String(model || searchConfig.model || ''),
+      model: selectedModel,
       max_tokens: Math.min(8000, Math.max(200, Number(maxTokens) || 4000)),
       // 关闭思考：否则长 transcript 下 thinking 会把 max_tokens 吃光，返回里只有 thinking 没有 text。
       thinking: { type: 'disabled' },
@@ -92,7 +108,7 @@ export async function requestModel({
       payload.temperature = Number(temperature);
     }
 
-    const res = await fetch(`${baseURL}/messages`, {
+    const request = {
       method: 'POST',
       headers: {
         'content-type': 'application/json',
@@ -101,14 +117,28 @@ export async function requestModel({
       },
       body: JSON.stringify(payload),
       signal: controller.signal
-    });
+    };
+    const url = `${baseURL}/messages`;
+    let res;
+    try {
+      res = await fetch(url, request);
+    } catch (error) {
+      if (!review || controller.signal.aborted || !RETRYABLE_CONNECT_CODES.has(transportCode(error))) throw error;
+      await delay(180, undefined, { signal: controller.signal });
+      attempts = 2;
+      res = await fetch(url, request);
+    }
     if (!res.ok) {
-      const body = await res.text().catch(() => '');
-      const error = `HTTP ${res.status} ${String(body).replace(/\s+/g, ' ').slice(0, 200)}`;
-      recordUsage({ caller, model: payload.model, ok: false, ms: Date.now() - startedAt, error });
+      const body = review ? '' : await res.text().catch(() => '');
+      const error = review ? `HTTP ${res.status}` : `HTTP ${res.status} ${String(body).replace(/\s+/g, ' ').slice(0, 200)}`;
+      if (review) void res.body?.cancel().catch(() => {});
+      recordUsage({ caller, model: selectedModel, ok: false, ms: Date.now() - startedAt, error, attempts });
       return { ok: false, error, ms: Date.now() - startedAt };
     }
-    const data = await res.json().catch(() => null);
+    const data = await res.json().catch((error) => {
+      if (controller.signal.aborted || ['AbortError', 'TimeoutError'].includes(error?.name)) throw error;
+      return null;
+    });
     const text = (Array.isArray(data?.content) ? data.content : [])
       .filter((block) => block?.type === 'text')
       .map((block) => String(block.text ?? ''))
@@ -118,26 +148,27 @@ export async function requestModel({
       const kinds = (Array.isArray(data?.content) ? data.content : []).map((b) => b?.type).filter(Boolean).join(',') || '空';
       const stop = data?.stop_reason ? `，stop_reason=${data.stop_reason}` : '';
       const error = `模型没有返回文本（blocks=${kinds}${stop}）`;
-      recordUsage({ caller, model: payload.model, ok: false, usage: data?.usage, ms: Date.now() - startedAt, error });
+      recordUsage({ caller, model: selectedModel, ok: false, usage: data?.usage, ms: Date.now() - startedAt, error, attempts });
       return { ok: false, error, ms: Date.now() - startedAt };
     }
-    recordUsage({ caller, model: payload.model, ok: true, usage: data?.usage, ms: Date.now() - startedAt });
+    recordUsage({ caller, model: selectedModel, ok: true, usage: data?.usage, ms: Date.now() - startedAt, attempts });
     return {
       ok: true,
       text: text.slice(0, budget),
-      model: String(model || searchConfig.model || ''),
+      model: selectedModel,
       source,
       usage: data?.usage || null,
       ms: Date.now() - startedAt
     };
   } catch (error) {
-    const name = error?.name;
-    recordUsage({ caller, model, ok: false, ms: Date.now() - startedAt, error: name === 'AbortError' ? `模型超时（${timeoutMs}ms）` : String(error?.message ?? error) });
-    return {
-      ok: false,
-      error: name === 'AbortError' ? `模型超时（${timeoutMs}ms）` : String(error?.message ?? error),
-      ms: Date.now() - startedAt
-    };
+    const timedOut = controller.signal.aborted || ['AbortError', 'TimeoutError'].includes(error?.name);
+    const code = transportCode(error);
+    const reason = timedOut ? `模型超时（${timeoutMs}ms）`
+      : review ? (code ? `模型连接失败（${code}）` : '模型请求失败')
+        : String(error?.message ?? error);
+    const ms = Date.now() - startedAt;
+    recordUsage({ caller, model: selectedModel, ok: false, ms, error: reason, attempts });
+    return { ok: false, error: reason, ms };
   } finally {
     clearTimeout(timer);
   }

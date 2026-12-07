@@ -9,18 +9,32 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { DEFAULT_DIR, loadConfig, clearConfigCache, memorySection, ownerQQ } from './config.mjs';
+import { loadConfig, clearConfigCache, memorySection, ownerQQ } from './config.mjs';
+import { defaultMemoryDir, expandPlaceholders, pathValue } from './local-paths.mjs';
 
 const MAX_MESSAGE_CHARS = 8000;
 const SEARCH_MIN_QUERY = 1;
+
+// 显式绑定的活动目录：由宿主（DSMP 记忆引擎）在每次维护前设置，
+// 避免「引擎拿着 A 目录、store 却按 config/env 落到 B 目录」的双根写入。
+let ACTIVE_DIR = '';
+
+export function setActiveDir(dir = '') {
+  ACTIVE_DIR = String(dir || '').trim();
+}
+
+export function activeDir() {
+  return ACTIVE_DIR;
+}
 
 export { clearConfigCache };
 
 function cfg() {
   const c = memorySection();
   // 测试隔离：QQ_MEMORY_DIR 只覆盖当前进程的日志目录，生产环境不设置这个变量。
-  const envDir = String(process.env.QQ_MEMORY_DIR || '').trim();
-  const dir = envDir || String(c.dir || DEFAULT_DIR).trim() || DEFAULT_DIR;
+  const envDir = pathValue(expandPlaceholders(process.env.QQ_MEMORY_DIR));
+  const boundDir = ACTIVE_DIR;
+  const dir = boundDir || envDir || c.dir || defaultMemoryDir();
   const dailyAt = String(c.dailyAt || '').trim();
   return {
     enabled: c.enabled !== false,
@@ -171,6 +185,7 @@ function readState() {
     profileUpdatedAt: Number(raw.profileUpdatedAt) || 0,
     // 事实卡已注入到哪个会话（按 DSH sessionId 记；换会话后自然再注入一次）。
     profileInjectedFor: typeof raw.profileInjectedFor === 'string' ? raw.profileInjectedFor : '',
+    profileVersions: raw.profileVersions && typeof raw.profileVersions === 'object' ? raw.profileVersions : {},
     // 已检查过「新会话是否缺交接摘要」的会话（每个会话只补一次，避免每轮都跑模型）。
     autoHandoverFor: typeof raw.autoHandoverFor === 'string' ? raw.autoHandoverFor : ''
   };
@@ -257,13 +272,13 @@ function rememberSeen(id, st) {
 /**
  * 追加一条完整消息。失败返回 false，不抛异常（聊天主链路不能被日志拖垮）。
  */
-export function recordMessage({ key, role, text, sender = '', time = Date.now(), messageId = '', media = [], source = '' } = {}) {
+export function recordMessage({ key, role, text, sender = '', time = Date.now(), messageId = '', media = [], source = '', review } = {}) {
   try {
     const c = cfg();
     if (!c.enabled || !key) return false;
     // 长期记忆只记 owner 私聊；群聊/其他人不进这个日志，避免把群聊内容带进后续上下文。
     const owner = ownerQQ();
-    if (owner && String(key) !== `private:${owner}`) return false;
+    if (!owner || String(key) !== `private:${owner}`) return false;
     const content = cleanText(text, c.maxCharsPerMessage);
     const hasMedia = Array.isArray(media) && media.length > 0;
     if (!content && !hasMedia) return false;
@@ -285,7 +300,14 @@ export function recordMessage({ key, role, text, sender = '', time = Date.now(),
       return `${label}${file}`.slice(0, 80) || '[媒体]';
     }) : [],
       messageId: String(messageId ?? '').slice(0, 80),
-      source: cleanText(source, 40)
+      source: cleanText(source, 40),
+      ...(review ? { review: {
+        saidAt: Number(review.saidAt) || 0,
+        arrivedAt: ts,
+        ...(role === 'assistant' ? { sent: review.sent === true } : {
+          eligible: review.eligible === true, text: cleanText(review.text, c.maxCharsPerMessage)
+        })
+      } } : {})
     };
     ensureDirs();
     // hot/<YYYY-MM-DD>/ 是每天新建的子目录，必须在 append 前自己建：appendFileSync 不建父目录。
@@ -305,12 +327,57 @@ export function recordMessage({ key, role, text, sender = '', time = Date.now(),
   }
 }
 
-export function recordIncoming({ key, text, sender, isOwner = false, time, messageId, media } = {}) {
-  return recordMessage({ key, role: 'user', text, sender: sender || (isOwner ? '用户' : ''), time, messageId, media, source: 'incoming' });
+export function recordIncoming({ key, text, sender, isOwner = false, time, messageId, media, review } = {}) {
+  return recordMessage({ key, role: 'user', text, sender: sender || (isOwner ? '用户' : ''), time, messageId, media, source: 'incoming', review });
 }
 
-export function recordOutgoing({ key, text, time, messageId, source = 'assistant' } = {}) {
-  return recordMessage({ key, role: 'assistant', text, sender: '小助手', time, messageId, source });
+export function recordOutgoing({ key, text, time, messageId, source = 'assistant', review } = {}) {
+  return recordMessage({ key, role: 'assistant', text, sender: '小助手', time, messageId, source, review });
+}
+
+/**
+ * 归档目标已存在时按行合并：保留两边全部行、按时间排序、去重，再原子替换目标。
+ * 只允许在目标持久化成功之后由调用方删除源文件。
+ */
+export function mergeJsonlInto(src, target) {
+  const readLines = (file) => fs.readFileSync(file, 'utf8').split('\n').filter((line) => line.trim());
+  const targetLines = readLines(target);
+  const seen = new Set(targetLines.map((line) => line.trim()));
+  const merged = targetLines.slice();
+  for (const line of readLines(src)) {
+    const key = line.trim();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    merged.push(line);
+  }
+  const tsOf = (line) => {
+    try {
+      const row = JSON.parse(line);
+      for (const value of [row.at, row.ts, row.time, row.sentAt]) {
+        if (typeof value === 'number' && Number.isFinite(value)) return value;
+        if (typeof value !== 'string' || !value.trim()) continue;
+        const numeric = Number(value);
+        if (Number.isFinite(numeric)) return numeric;
+        const iso = Date.parse(value);
+        if (Number.isFinite(iso)) return iso;
+      }
+      return 0;
+    } catch {
+      return 0;
+    }
+  };
+  const sorted = merged.map(line => ({ line, ts: tsOf(line) })).sort((a, b) => a.ts - b.ts);
+  const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
+  try {
+    fs.writeFileSync(tmp, `${sorted.map(row => row.line).join('\n')}\n`, 'utf8');
+    fs.renameSync(tmp, target);
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
+  return merged.length;
 }
 
 /** 把 7 天窗口之外的 hot 日目录移动到 archive；返回移动的文件数。 */
@@ -338,11 +405,20 @@ export function archiveOld(now = Date.now()) {
           const target = path.join(d.archive, monthStr(day), `${file.replace(/\.jsonl$/, '')}-${day}.jsonl`);
           try {
             fs.mkdirSync(path.dirname(target), { recursive: true });
-            if (fs.existsSync(target)) fs.unlinkSync(src);
-            else fs.renameSync(src, target);
+            if (fs.existsSync(target)) {
+              // 目标已存在：内容完全一致才删源；否则合并两边全部行（保留独有消息）。
+              if (fs.readFileSync(src).equals(fs.readFileSync(target))) {
+                fs.unlinkSync(src);
+              } else {
+                mergeJsonlInto(src, target);
+                fs.unlinkSync(src);
+              }
+            } else {
+              fs.renameSync(src, target);
+            }
             moved += 1;
           } catch {
-            // 单个文件失败不影响其它文件；下次归档会再试。
+            // 单个文件失败不影响其它文件；下次归档会再试（源文件保留）。
           }
         }
         try {
@@ -359,8 +435,9 @@ export function archiveOld(now = Date.now()) {
   }
 }
 
-function listJsonlFiles(key) {
-  const d = dirs();
+function listJsonlFiles(key, dir) {
+  const raw = dir ? path.join(dir, 'raw') : '';
+  const d = dir ? { root: dir, raw, hot: path.join(raw, 'hot'), archive: path.join(raw, 'archive') } : dirs();
   const slug = safeKey(key);
   const out = [];
   const seen = new Set();
@@ -404,6 +481,38 @@ function readLines(file) {
   } catch {
     return [];
   }
+}
+
+/** Read private chat evidence without changing the source store or relying on its active config. */
+export function readPrivateChatLog(dir, key, { from = 0, to = Infinity } = {}) {
+  const result = { rows: [], files: 0, invalid: 0, unreadable: 0, lines: 0 };
+  if (!dir || !/^private:\d+$/.test(key || '')) return result;
+  const raw = path.join(dir, 'raw');
+  for (const file of listJsonlFiles(key, dir).sort()) {
+    const name = path.basename(file);
+    const slug = safeKey(key);
+    if (name !== slug + '.jsonl' && !new RegExp('^' + slug + '-\\d{4}-\\d{2}-\\d{2}\\.jsonl$').test(name)) continue;
+    // File dates describe arrival. Older arrival files cannot contain new messages,
+    // while newer files can contain late events for an earlier review batch.
+    const date = name === slug + '.jsonl' ? path.basename(path.dirname(file)) : name.slice(slug.length + 1, -6);
+    const fileDay = Date.parse(date);
+    if (Number.isFinite(fileDay) && fileDay < from - 2 * 86_400_000) continue;
+    result.files += 1;
+    let content;
+    try { content = fs.readFileSync(file, 'utf8'); } catch { result.unreadable += 1; continue; }
+    const fileRef = path.relative(raw, file).split(path.sep).join('/');
+    for (const [offset, line] of content.split(/\r?\n/).entries()) {
+      if (!line.trim()) continue;
+      result.lines += 1;
+      let entry;
+      try { entry = JSON.parse(line); } catch { result.invalid += 1; continue; }
+      if (entry?.key !== key) continue;
+      const at = Number(entry.review?.saidAt) || Date.parse(entry.ts);
+      if (Number.isFinite(at) && (at < from || at >= to)) continue;
+      result.rows.push({ ...entry, file: fileRef, line: offset + 1 });
+    }
+  }
+  return result;
 }
 
 /**
@@ -455,9 +564,9 @@ export function searchMessages({ key, query = '', from = '', to = '', limit } = 
 }
 
 /** 最近 N 条日志（不检索），用于交接摘要。 */
-export function recentMessages(key, limit = 80) {
+export function recentMessages(key, limit = 80, dir) {
   const rows = [];
-  for (const file of listJsonlFiles(key)) for (const row of readLines(file)) rows.push(row);
+  for (const file of listJsonlFiles(key, dir)) for (const row of readLines(file)) rows.push(row);
   rows.sort((a, b) => new Date(a.ts) - new Date(b.ts));
   return rows.slice(-Math.max(1, limit));
 }
@@ -745,7 +854,7 @@ export function renderProfileCard() {
   let body = text.length > c.profileMaxChars ? `${text.slice(0, c.profileMaxChars - 20)}…` : text;
   // profile.md 里已经带标题行：渲染时先摘掉，避免卡头重复两遍
   body = body.replace(/^【长期记忆（事实卡）】\s*\n（[^\n]*）\s*\n?/, '').trim();
-  return `【长期记忆（事实卡）】\n（长期有效的事实与约定，按需参考；和用户最新的话冲突时以最新的话为准。）\n${body}`;
+  return `【长期记忆（事实卡）】\n（当前事实卡优先于旧事实卡和交接摘要。和用户最新的话冲突时以最新的话为准。）\n${body}`;
 }
 
 export function profileInjectedAt() {
@@ -769,15 +878,21 @@ export function profileReinjectedAt(sessionId) {
   return r && String(r.sessionId || '') === String(sessionId || '') ? Number(r.at) || 0 : 0;
 }
 
-export function profileInjectedFor(sessionId) {
-  return String(getState().profileInjectedFor || '') === String(sessionId || '');
+export function profileInjectedFor(sessionId, version) {
+  const st = getState();
+  if (version) return st.profileVersions?.[sessionId] === version;
+  return String(st.profileInjectedFor || '') === String(sessionId || '');
 }
 
-export function markProfileInjected(sessionId) {
+export function markProfileInjected(sessionId, version) {
   try {
     const st = getState();
     st.profileInjectedFor = String(sessionId || '');
     st.profileInjectedAt = Date.now();
+    if (version && sessionId) {
+      const prior = Object.entries(st.profileVersions || {}).filter(([id]) => id !== sessionId).slice(-63);
+      st.profileVersions = Object.fromEntries([...prior, [sessionId, version]]);
+    }
     saveStateSoon();
     return true;
   } catch {
@@ -817,6 +932,33 @@ export function markRulesInjected(sessionId, hash) {
   } catch {
     return false;
   }
+}
+
+/**
+ * 「本轮注入过哪些事实」的短期记账（只存 id，不存正文）。
+ * 自述提及用它排除「她只是复述刚注入的检索结果」的情况。
+ */
+export function markInjectedFactIds(sessionId, ids) {
+  try {
+    const st = getState();
+    st.injectedFactIds = {
+      sessionId: String(sessionId || ''),
+      ids: (Array.isArray(ids) ? ids : []).map(String).slice(0, 50),
+      at: Date.now()
+    };
+    saveStateSoon();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function injectedFactIdsFor(sessionId) {
+  const r = getState().injectedFactIds;
+  if (!r || String(r.sessionId || '') !== String(sessionId || '')) return [];
+  // 只认最近 30 分钟内的记账，避免旧会话的 id 一直挂着。
+  if (Date.now() - (Number(r.at) || 0) > 30 * 60000) return [];
+  return Array.isArray(r.ids) ? r.ids.map(String) : [];
 }
 
 export function rulesInfo() {

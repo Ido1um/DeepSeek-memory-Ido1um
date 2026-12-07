@@ -18,6 +18,13 @@
 import { SLOT_ORDER, SLOT_LABEL, SINGLE_VALUE_SLOTS, groupByTopic, rootOf } from './topics.mjs';
 import { PARITY_LABEL, WEEK_LABEL } from './schedule.mjs';
 import { toEntries, selectSingle, pruneCrossSlot, capEntries, capEvents, entityOf, cleanValue } from './card-hygiene.mjs';
+import { annotateRelativeTime } from './timeparse.mjs';
+
+/** 展示层把「今晚/明天」补成带日期的写法，真源 value 不动。 */
+function withDateHint(f, text) {
+  const when = Number(f?.saidAt) || Number(f?.createdAt) || 0;
+  return when ? annotateRelativeTime(String(text || ''), when) : String(text || '');
+}
 
 export const TREE_HEADER = '【长期记忆（事实卡）】';
 
@@ -36,6 +43,8 @@ const TIER_RANK = { hard: 3, long: 2, general: 1, temp: 0 };
 // 多值槽位默认封顶；mentionsPerSlot 只作为统一下限/上限兜底。
 const SLOT_CAPS = {
   pref: 3, intel: 3, note: 3, event: 2, plan: 2, gear: 2, game: 2, edition: 2, skill: 2, material: 2,
+  // 课表按天排，多值；封顶 5 条（渲染层上限），保证「明天有课」能读到当天几门。
+  course: 5,
 };
 
 function normalizeCfg(raw = {}) {
@@ -123,7 +132,7 @@ function slotEntriesOf(topicFacts) {
   }
   const raw = {};
   for (const [slot, list] of bySlot) {
-    const vals = list.map((f) => (slot === 'course' ? courseValueOf(f) : (f.value || f.text)));
+    const vals = list.map((f) => (slot === 'course' ? courseValueOf(f) : withDateHint(f, (f.lastRewriteAt && f.text) || f.value || f.text)));
     raw[slot] = toEntries(vals, list, { slot });
   }
   return pruneCrossSlot(raw);
@@ -219,7 +228,7 @@ export function buildTreeCard(facts = [], rawCfg = {}, topics = []) {
     for (const slot of keys.slice(0, maxSlots)) {
       const entries = slots[slot];
       if (!entries || !entries.length) continue;
-      // 生日不渲染成长句：直接读结构化 birthday 字段，输出「生日：2007年9月5日」。
+      // 生日不渲染成长句：直接读结构化 birthday 字段，输出「生日：1999年6月18日」。
       if (slot === 'birthday') {
         const best = new Map();
         for (const e of entries) {
@@ -246,7 +255,17 @@ export function buildTreeCard(facts = [], rawCfg = {}, topics = []) {
         picked = [{ value, fact }];
       } else {
         const cap = Math.max(1, Math.min(5, SLOT_CAPS[slot] || cfg.mentionsPerSlot));
+        // 课表按「周几 + 时间」排，别按文案长度随机截断（否则周一可能只剩实验课）。
+        if (slot === 'course') {
+          entries.sort((a, b) => {
+            const ca = a.fact?.course || {};
+            const cb = b.fact?.course || {};
+            return (Number(ca.day) || 9) - (Number(cb.day) || 9)
+              || String(ca.start || '99:99').localeCompare(String(cb.start || '99:99'));
+          });
+        }
         picked = slot === 'event' ? capEvents(entries, cap) : capEntries(entries, cap);
+        if (slot === 'course') picked = entries.slice(0, cap);
       }
       const line = balanceTail(clip(`${label}：${picked.map((e) => vclip(e.value)).join('、')}`, lineMax));
       if (!line) continue;
@@ -296,7 +315,7 @@ export function buildTreeCard(facts = [], rawCfg = {}, topics = []) {
       if (!list.length) continue;
       const parts = list.map((f) => {
         // 旧事行同样过清洗：技术噪声（记忆/日志/注入…）不进卡。
-        const clean = cleanValue(f.value, { slot: 'event' }) || '';
+        const clean = cleanValue(withDateHint(f, f.value), { slot: 'event' }) || '';
         if (!clean) return '';
         const date = f?.dates?.[0]?.date || (f.saidAt ? new Date(Number(f.saidAt) + 8 * 3600e3).toISOString().slice(5, 10) : '');
         const val = clipOldValue(clean, 40);
@@ -393,7 +412,7 @@ export function buildTreeCard(facts = [], rawCfg = {}, topics = []) {
     const lines = [];
     const list = [];
     for (const f of orphanSorted) {
-      const body = clip(f.value || f.text || '', cfg.mainLineChars);
+      const body = clip((f.lastRewriteAt && f.text) || f.value || f.text || '', cfg.mainLineChars);
       if (!body) continue;
       lines.push(`· ${body}`);
       list.push(f);

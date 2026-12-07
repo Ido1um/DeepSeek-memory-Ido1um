@@ -40,7 +40,7 @@ function fact(o) {
 }
 
 const FACTS = [
-  fact({ id: 'birth-owner', slot: 'birthday', topicId: 't-identity', about: 'user', tier: 'hard', value: '生日是2007年9月5日', text: '用户生日：2007年9月5日，示例省份人', I: 1 }),
+  fact({ id: 'birth-owner', slot: 'birthday', topicId: 't-identity', about: 'user', tier: 'hard', value: '生日是1999年6月18日', text: '用户生日：1999年6月18日，示例省份人', I: 1 }),
   fact({ id: 'birth-bot', slot: 'birthday', topicId: 't-bot', about: 'bot', tier: 'long', value: '生日是2023年3月15日', text: '助手生日：2023年3月15日', I: 0.8 }),
   fact({ id: 'gear-a7r3', slot: 'gear', topicId: 't-photo', about: 'user', tier: 'long', value: 'Z8X配2875ZA，备用56F1.4', text: '摄影器材：索尼Z8X机身，配24-70GM与56F1.4', I: 0.8 }),
   fact({ id: 'photo-pref', slot: 'pref', topicId: 't-photo', about: 'user', tier: 'general', value: '喜欢拍月亮和夜景', text: '摄影偏好：喜欢拍月亮堆栈和城市夜景' }),

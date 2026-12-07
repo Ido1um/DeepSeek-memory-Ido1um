@@ -112,6 +112,7 @@ function baseEvents(dir = '') {
   const doc = readBase(dir);
   if (!doc) return [];
   return doc.facts.map((f) => ({
+    ...f,
     ev: 'fact',
     id: f.id,
     sig: f.sig,
@@ -259,6 +260,23 @@ function applyEvent(map, ev) {
       fragments: Array.isArray(ev.fragments) ? ev.fragments.slice(0, 5) : [],
       accessCount: Number.isFinite(Number(ev.accessCount)) ? Number(ev.accessCount) : 0,
       lastRetrievedAt: toMs(ev.lastRetrievedAt) || 0,
+      lastMentionAt: toMs(ev.lastMentionAt) || 0,
+      sameDayHits: Math.max(1, Number(ev.sameDayHits) || 1),
+      // 没有这个字段就不要留 undefined 的键：DSH 工具结果按「无损 JSON」校验，
+      // 一个 undefined 的键就会让整次调用失败（历史事件没有也不用造）。
+      ...(Number.isFinite(ev.supportDays) ? { supportDays: ev.supportDays } : {}),
+      mentionSources: Array.isArray(ev.mentionSources) ? ev.mentionSources.slice(-64) : [],
+      lastDisputeId: String(ev.lastDisputeId || ''),
+      lastInjectedAt: toMs(ev.lastInjectedAt) || 0,
+      lastReviewAt: toMs(ev.lastReviewAt) || 0,
+      lastRewriteAt: toMs(ev.lastRewriteAt) || 0,
+      lastReviewManualAt: toMs(ev.lastReviewManualAt) || 0,
+      lastReviewNight: String(ev.lastReviewNight || ''),
+      lastReviewId: String(ev.lastReviewId || ''),
+      reviewPinned: ev.reviewPinned === true,
+      reviewBoost: Number(ev.reviewBoost) || 0,
+      reviewEvidence: Array.isArray(ev.reviewEvidence) ? [...ev.reviewEvidence] : [],
+      reviewHistory: Array.isArray(ev.reviewHistory) ? [...ev.reviewHistory] : [],
       source: ev.source && typeof ev.source === 'object' ? ev.source : null,
       tier: ev.tier === 'hard' ? 'hard' : ev.tier || 'general',
       I: Number.isFinite(Number(ev.I)) ? Number(ev.I) : 0.2,
@@ -333,11 +351,67 @@ function applyEvent(map, ev) {
   const cur = map.get(id);
   if (!cur) return;
   if (ev.ev === 'mention') {
+    if (ev.self === true) {
+      // 自述提及：她自己主动说起这条事实。只修「最近」，不加「重要性」——
+      // 否则「注入 → 复述 → 加分 → 更常注入」会自增强。
+      const selfAt = toMs(ev.at) || 0;
+      const selfSource = ev.source?.id ? String(ev.source.id) : '';
+      if ((selfSource && cur.mentionSources.includes(selfSource)) || (selfAt && selfAt < cur.lastMentionAt)) return;
+      if (selfSource) cur.mentionSources = [...cur.mentionSources, selfSource].slice(-64);
+      cur.lastAt = selfAt || cur.lastAt;
+      cur.lastMentionAt = Math.max(cur.lastMentionAt, selfAt);
+      cur.lastSelfMentionAt = Math.max(Number(cur.lastSelfMentionAt) || 0, selfAt);
+      if (cur.status === 'expired') cur.status = 'active';
+      return;
+    }
+    const sourceId = ev.source?.id ? String(ev.source.id) : '';
+    const at = toMs(ev.at);
+    if ((sourceId && cur.mentionSources.includes(sourceId)) || (at && at < cur.lastMentionAt)) return;
+    if (sourceId) cur.mentionSources = [...cur.mentionSources, sourceId].slice(-64);
+    if (Number.isFinite(ev.sameDayHits)) cur.sameDayHits = ev.sameDayHits;
+    if (Number.isFinite(ev.supportDays)) cur.supportDays = ev.supportDays;
     cur.hits = Math.max(cur.hits, Number(ev.hits) || cur.hits + 1);
     if (ev.s != null && Number.isFinite(Number(ev.s))) cur.s = Number(ev.s);
     if (Number.isFinite(Number(ev.I))) cur.I = Number(ev.I);
     cur.lastAt = toMs(ev.at) || cur.lastAt;
+    cur.lastMentionAt = Math.max(cur.lastMentionAt, toMs(ev.at) || 0);
     if (cur.status === 'expired') cur.status = 'active';
+  } else if (ev.ev === 'reviewRecall') {
+    cur.lastInjectedAt = Math.max(cur.lastInjectedAt, toMs(ev.at) || 0);
+  } else if (ev.ev === 'review') {
+    if (!ev.reviewId || cur.lastReviewNight === ev.night || !Number.isFinite(ev.after?.I)) return;
+    const rewrite = ev.action === 'rewrite';
+    if (rewrite && (!ev.evidence?.key || cur.reviewEvidence.includes(ev.evidence.key))) return;
+    cur.I = ev.after.I;
+    if (rewrite) {
+      if (typeof ev.after.text === 'string') cur.text = ev.after.text;
+      cur.reviewEvidence.push(ev.evidence.key);
+      cur.reviewBoost += Number(ev.boost) || 0;
+      cur.lastRewriteAt = toMs(ev.at) || 0;
+    }
+    cur.lastReviewAt = toMs(ev.at) || 0;
+    cur.lastReviewNight = String(ev.night || '');
+    cur.lastReviewId = ev.reviewId;
+    cur.reviewHistory = [...cur.reviewHistory, {
+      reviewId: ev.reviewId, action: ev.action, at: ev.at, before: ev.before, after: ev.after, boost: Number(ev.boost) || 0,
+      evidence: ev.evidence, usage: ev.usage, lastAt: cur.lastAt, versions: cur.versions, s: cur.s,
+      tier: cur.tier, manualAt: cur.lastReviewManualAt
+    }].slice(-30);
+  } else if (ev.ev === 'reviewUndo') {
+    const target = cur.reviewHistory.find((entry) => entry.reviewId === ev.target);
+    if (!target || target.undone || cur.lastReviewId !== target.reviewId) return;
+    cur.text = target.before.text;
+    cur.I = target.before.I;
+    // Keep evidence and cooldown so an undone rewrite cannot be reapplied automatically.
+    cur.reviewBoost = Math.max(0, cur.reviewBoost - (target.boost || 0));
+    cur.reviewHistory = cur.reviewHistory.map((entry) => entry.reviewId === ev.target ? { ...entry, undone: true } : entry);
+  } else if (ev.ev === 'reviewPin') {
+    cur.reviewPinned = ev.pinned === true;
+    cur.lastReviewManualAt = toMs(ev.at) || 0;
+  } else if (ev.ev === 'reviewImportance') {
+    if (!Number.isFinite(ev.I) || ev.I < 0 || ev.I > 1) return;
+    cur.I = ev.I;
+    cur.lastReviewManualAt = toMs(ev.at) || 0;
   } else if (ev.ev === 'retrieved') {
     // v10：检索命中只记「被想起来」，不涨分、不当提及（同 fact 每天最多一条，由调用方去重）
     cur.accessCount = (Number(cur.accessCount) || 0) + 1;
@@ -364,6 +438,10 @@ function applyEvent(map, ev) {
     if (ev.due) cur.due = ev.due;
     if (Number(ev.dueAt)) cur.dueAt = Number(ev.dueAt);
     if (typeof ev.task === 'boolean') cur.task = ev.task;
+    // 3.1.1 M5：待办收尾（done/cancelled）也只追加，不删历史。
+    if (ev.taskStatus !== undefined) cur.taskStatus = String(ev.taskStatus || '');
+    if (ev.doneAt !== undefined) cur.doneAt = Number(ev.doneAt) || 0;
+    if (ev.doneBy !== undefined) cur.doneBy = String(ev.doneBy || '');
     if (ev.duePhrase) cur.duePhrase = ev.duePhrase;
     // 记忆 3.0：给已存在的事实补挂主题/槽位（迁移与归并都走这条，不重写历史行）。
     if (ev.topicId !== undefined) cur.topicId = String(ev.topicId || '');
@@ -390,17 +468,26 @@ function applyEvent(map, ev) {
   } else if (ev.ev === 'notified') {
     cur.notifiedAt = toMs(ev.at) || Date.now();
   } else if (ev.ev === 'supersede') {
+    if (ev.disputeId && cur.lastDisputeId === ev.disputeId) return;
+    const oldDue = cur.dueAt;
     if (ev.value !== undefined) cur.value = ev.value;
-    if (ev.quote) cur.quote = ev.quote;
+    if (ev.text !== undefined) cur.text = String(ev.text || '');
+    if (ev.quote !== undefined) cur.quote = String(ev.quote || '');
     if (ev.label) cur.label = ev.label;
-    if (ev.source && typeof ev.source === 'object') cur.source = ev.source;
-    // 新值可能带着新的时间锚（「今晚」换成另一晚）——跟着一起换，别让新值顶着旧有效期。
-    if (Number(ev.saidAt)) cur.saidAt = Number(ev.saidAt);
+    if (ev.source !== undefined) cur.source = ev.source;
+    if (ev.saidAt !== undefined) cur.saidAt = Number(ev.saidAt) || 0;
+    if (ev.task !== undefined) cur.task = ev.task === true;
+    if (ev.due !== undefined) cur.due = String(ev.due || '');
+    if (ev.dueAt !== undefined) cur.dueAt = Number(ev.dueAt) || 0;
+    if (ev.duePhrase !== undefined) cur.duePhrase = String(ev.duePhrase || '');
+    if (ev.recurring !== undefined) cur.recurring = ev.recurring === true;
+    if (oldDue !== cur.dueAt) cur.notifiedAt = 0;
+    if (ev.disputeId) cur.lastDisputeId = ev.disputeId;
     if (Array.isArray(ev.dates)) cur.dates = ev.dates.slice(0, 4);
     if (ev.validUntil !== undefined) cur.validUntil = Number(ev.validUntil) || 0;
     if (ev.timePhrase !== undefined) cur.timePhrase = ev.timePhrase || '';
     if (ev.timeConfidence !== undefined) cur.timeConfidence = Number(ev.timeConfidence) || 0;
-    if (ev.birthday && typeof ev.birthday === 'object') cur.birthday = ev.birthday;
+    if (ev.birthday !== undefined) cur.birthday = ev.birthday || null;
     // 3.1：她自己重写时，作者与口气跟着换（被抽取器覆盖的旧值保留在事件流里）
     if (ev.author === 'self' || ev.author === 'extract' || ev.author === 'correction') cur.author = ev.author;
     if (ev.voice === 'first' || ev.voice === 'third') cur.voice = ev.voice;
@@ -410,12 +497,15 @@ function applyEvent(map, ev) {
     if (ev.course !== undefined) cur.course = ev.course && typeof ev.course === 'object' ? ev.course : null;
     cur.versions = (Number(cur.versions) || 1) + 1;
     cur.supersededAt = toMs(ev.at) || Date.now();
-    cur.lastAt = toMs(ev.at) || cur.lastAt;
+    if (ev.saidAt === undefined) cur.lastAt = toMs(ev.at) || cur.lastAt;
+    else if (cur.saidAt) cur.lastAt = Math.max(cur.lastAt, cur.saidAt);
     if (cur.status === 'expired') cur.status = 'active';
   } else if (ev.ev === 'revise') {
     // 3.1 P7：人工/她自己修订。值改了，但历史留在事件流与 logs/fact-history.jsonl。
     if (ev.value !== undefined) cur.value = String(ev.value || '');
     if (ev.text !== undefined) cur.text = String(ev.text || '');
+    if (ev.nightly?.kind === 'rewrite') cur.lastRewriteAt = toMs(ev.at) || Date.now();
+    if (ev.nightlyUndo && ev.restoreRewriteAt !== undefined) cur.lastRewriteAt = Number(ev.restoreRewriteAt) || 0;
     if (ev.quote !== undefined) cur.quote = String(ev.quote || '');
     if (ev.validUntil !== undefined) cur.validUntil = Number(ev.validUntil) || 0;
     if (ev.dates !== undefined) cur.dates = Array.isArray(ev.dates) ? ev.dates.slice(0, 4) : [];
@@ -476,6 +566,17 @@ export function materialize(events = readEvents().rows, invalidated = readInvali
     // 3.0 补丁：对外只暴露统一的「事件时间」at；过期不删数据，只降级。
     f.at = Number(f.saidAt) || Number(f.createdAt) || 0;
     f.expired = isExpired(f.validUntil, now);
+    // 一次性相对说法（今晚/明天…）过去两天就当旧事——与 createIndex.deriveTime 同一规则，
+    // 否则 materialize 路径（重建卡脚本）会把它继续挂在「现在」区。
+    if (!f.expired && !f.validUntil && !f.course && !f.birthday) {
+      const said = Number(f.saidAt) || Date.parse(f.saidAt) || 0;
+      const value = String(f.value || '');
+      const future = (f.dates || []).some((d) => d && d.date && Date.parse(`${d.date}T23:59:59+08:00`) > now);
+      if (said && !future && now - said > 2 * 86400000 && /今晚|今夜|明晚|明早|今天|明天|昨天|前天|后天|大后天/.test(value)) {
+        f.expired = true;
+        f.expiredReason = 'relative-past';
+      }
+    }
     // 3.0 补丁：生日必须落到日期字段。老事实（value 里写「3 月 15 日」）在这里补算，
     // 这样卡片/检索不用读文案，直接读 birthday.key（MM-DD）与 birthday.y。
     if (String(f.slot || '') === 'birthday' && !f.birthday) {
@@ -638,6 +739,18 @@ function createIndex(dir) {
       const said = Number(f.saidAt) || 0;
       f.at = said || Number(f.createdAt) || Number(f.lastAt) || 0;
       f.expired = Boolean(f.validUntil) && isExpired(f.validUntil, now);
+      // 没有有效期、但原文是一句「今晚/今天/明天」这种一次性说法，且已经过去两天以上：
+      // 按旧事处理。否则「11-01 说的今晚打算玩原神」到 11-07 还挂在卡的「现在」区，
+      // 读起来就像今晚——2026-11-07 用户指出的事实卡时间混乱。
+      if (!f.expired && !f.validUntil && !f.course && !f.birthday) {
+        const said = Number(f.saidAt) || Date.parse(f.saidAt) || 0;
+        const value = String(f.value || '');
+        const future = (f.dates || []).some((d) => d && d.date && Date.parse(`${d.date}T23:59:59+08:00`) > now);
+        if (said && !future && now - said > 2 * 86400000 && /今晚|今夜|明晚|明早|今天|明天|昨天|前天|后天|大后天/.test(value)) {
+          f.expired = true;
+          f.expiredReason = 'relative-past';
+        }
+      }
     }
   }
 

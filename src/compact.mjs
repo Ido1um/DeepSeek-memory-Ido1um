@@ -19,22 +19,26 @@ const atOf = (ev) => {
 const sizeOf = (f) => { try { return fs.statSync(f).size; } catch { return 0; } };
 
 export function planCompact(dir = '', { before, now = Date.now() } = {}) {
-  const cutoff = Number(before) || (now - KEEP_MS);
+  const cutoff = Number(before) || Date.parse(before) || (now - KEEP_MS);
   const p = lt.paths(dir);
   const { rows, bad } = lt.readJsonl(p.longterm);
   const keep = [];
   const drop = [];
   let oldest = 0;
   let newest = 0;
+  let keepSuffix = false;
   for (const ev of rows) {
     if (!ev || typeof ev !== 'object' || !ev.id) continue;
     const at = atOf(ev);
     if (at) { oldest = oldest ? Math.min(oldest, at) : at; newest = Math.max(newest, at); }
-    if (at && at <= cutoff) drop.push(ev); else keep.push(ev);
+    if (!at || at > cutoff) keepSuffix = true;
+    if (keepSuffix) keep.push(ev); else drop.push(ev);
   }
-  // 快照必须是「全量事件」折叠出的态（含旧快照），否则删旧事件就丢状态。
+  // Fold the old snapshot and the removed prefix. The suffix is replayed once
+  // in its original order, including delayed events with earlier timestamps.
   const allEvents = lt.readEvents(dir).rows;
-  const facts = lt.materialize(allEvents, lt.readInvalidated(dir));
+  const prefix = allEvents.slice(0, allEvents.length - rows.length + drop.length);
+  const facts = lt.materialize(prefix, {});
   const payload = { at: cutoff, savedAt: now, version: 1, facts };
   const keepBytes = keep.length ? Buffer.byteLength(keep.map((e) => JSON.stringify(e)).join('\n') + '\n') : 0;
   return {

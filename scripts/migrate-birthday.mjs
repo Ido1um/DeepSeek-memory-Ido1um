@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // 记忆 3.0：把「生日」落进日期字段。
 //
-// 以前生日只存在 value 文案里（「助手生日是3月15日」「用户 2007 年 9 月 5 日生…」），
+// 以前生日只存在 value 文案里（「助手生日是3月15日」「用户 1999 年 6 月 18 日生…」），
 // 检索问「生日」找不到用户那条、卡片也没法按日期展示。这个脚本给这类事实补：
 //   birthday: { y, m, d, key: 'MM-DD', yearly: true, who: 'owner'|'bot' }
 //   dates:    [{ date: 'YYYY-MM-DD'|'', kind: 'birthday', who, yearly: true, phrase }]

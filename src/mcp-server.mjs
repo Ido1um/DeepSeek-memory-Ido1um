@@ -16,6 +16,7 @@ import { materializeWithShadow } from './longterm.mjs';
 import { normalizeScoring, search as searchFacts } from './scoring-runner.mjs';
 import { diagnoseRecall, emptyRecallText, episodeIndex, explainRoute, formatRecallBody } from './recall-format.mjs';
 import { dayHintOf, dayKey, isScheduleQuery, scheduleAnswer } from './schedule.mjs';
+import { routeQuery } from './route.mjs';
 import { dataDir } from './store.mjs';
 
 const server = new McpServer({ name: 'deepseek-memory', version: '0.1.0' });
@@ -44,8 +45,10 @@ server.tool(
   },
   async ({ key, query, from, to, limit }) => {
     try {
-      const wantKey = String(key || `private:${ownerQQ()}`).trim();
-      const allowed = `private:${ownerQQ()}`;
+      const owner = ownerQQ();
+      if (!owner) return { content: [{ type: 'text', text: '请先在桥接配置中填写 QQ 管理员账号。' }], isError: true };
+      const allowed = `private:${owner}`;
+      const wantKey = String(key || allowed).trim();
       if (wantKey !== allowed) {
         return { content: [{ type: 'text', text: `只允许检索 ${allowed}（群聊与他人私聊不落盘）。` }], isError: true };
       }
@@ -117,9 +120,12 @@ server.tool(
       const eps = episodeIndex(dir);
       const { body, anchors } = formatRecallBody(rows, { eps, dir });
       const hint = explainRoute(qtext);
-      const header = qtext.trim()
-        ? `长期库「${qtext}」找到 ${rows.length} 条（按槽位/主题/主体/词法综合排序，可能含词相关项，自己再判一下${hint ? `；${hint}` : ''}）：`
-        : `长期库命中 ${rows.length} 条（按档位/分数排序）：`;
+      const taskRoute = routeQuery(qtext).task;
+      const header = taskRoute?.on
+        ? `我按待办找的（${taskRoute.label || '未来两周'}，按到期日排）——${qtext}：`
+        : qtext.trim()
+          ? `长期库「${qtext}」找到 ${rows.length} 条（按槽位/主题/主体/词法综合排序，可能含词相关项，自己再判一下${hint ? `；${hint}` : ''}）：`
+          : `长期库命中 ${rows.length} 条（按档位/分数排序）：`;
       const tail = anchors
         ? '（这些是长期事实，引用时保持一致；和用户最新的话冲突时以最新的话为准。带 ⟵ 窗口 的，可以用 qq_memory_window(sessionId, turnFrom, turnTo) 展开当时原话；带 📎 的，可以用 qq_memory_photo(sha1) 看当时那张图。）'
         : '（这些是长期事实，引用时保持一致；和用户最新的话冲突时以最新的话为准。带 📎 的，可以用 qq_memory_photo(sha1) 看当时那张图。）';

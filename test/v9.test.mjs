@@ -207,7 +207,7 @@ test('engine：四段注入不再只在注入卡那一轮出现', async (t) => {
   store.writeProfile('- 用户喜欢擂饭');
   rules.writeRules(process.env.QQ_MEMORY_DIR, '# 规则\n- 叫主公');
 
-  const engine = createMemoryEngine({ host: createNullHost() });
+  const engine = createMemoryEngine({ host: createNullHost({ ownerKey: 'private:10001' }) });
   const first = engine.composePrompt('private:10001', 'session-k', '在吗');
   assert.match(first.text, /【规则/);
   assert.match(first.text, /长期记忆/);

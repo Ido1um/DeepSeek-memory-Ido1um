@@ -76,6 +76,22 @@ export function appendClaim(dir = '', claim = {}) {
   return claim;
 }
 
+export function enqueueEvidenceClaims(dir, entries, key) {
+  const seen = new Set(readClaims(dir).map((row) => row.id));
+  for (const entry of entries) {
+    const { source, topicId, slot, value, quote } = entry;
+    if (!source?.at || !source.speaker || !value || !quote) continue;
+    const id = 'entry-' + crypto.createHash('sha256').update(JSON.stringify([
+      key, source.messageId || [source.sessionId, source.turn, source.at], topicId, slot, value
+    ])).digest('hex').slice(0, 24);
+    if (seen.has(id)) continue;
+    appendClaim(dir, { id, kind: 'extraction', status: 'pending', key, topicId, slot,
+      suggestedValue: value, quote, source, sessionId: source.sessionId, turn: source.turn,
+      at: source.at, createdAt: Date.now() });
+    seen.add(id);
+  }
+}
+
 export function updateClaim(dir = '', id = '', patch = {}) {
   const rows = readClaims(dir);
   const idx = rows.findIndex((r) => r.id === id);
@@ -232,7 +248,7 @@ function startOfDay(ms) {
 export function confirmClaim(dir = '', id = '', patch = {}) {
   const claim = readClaims(dir).find((c) => c.id === id);
   if (!claim) return { ok: false, error: '没有这条候选' };
-  if (claim.status === 'confirmed') return { ok: false, error: '这条已经确认过了' };
+  if (claim.status && claim.status !== 'pending') return { ok: false, error: '这条候选已经处理过了' };
   const topicId = String(patch.topicId || claim.topicId || 't-hust');
   const slot = String(patch.slot || claim.slot || 'exam');
   const program = String(patch.program || claim.program || '');
@@ -256,7 +272,7 @@ export function confirmClaim(dir = '', id = '', patch = {}) {
     program,
     subjects,
     class: 'fact',
-    source: { kind: 'claim', claimId: claim.id, by: patch.by || 'owner' },
+    source: { ...claim.source, kind: 'claim', claimId: claim.id, by: patch.by || 'owner' },
     src: { kind: 'window', sessionId: claim.sessionId, turn: claim.turn, at: claim.at },
     tier: TIER_BY_SLOT[slot] || 'general',
     I: 0.8,
@@ -275,12 +291,26 @@ export function confirmClaim(dir = '', id = '', patch = {}) {
   };
   // 同 sig 的旧条目退场（保留在事件流里）
   const active = lt.materialize(lt.readEvents(dir).rows, lt.readInvalidated(dir), now);
-  const old = active.find((f) => f.status === 'active' && f.topicId === topicId && f.slot === slot && (!program || !f.program || f.program === program));
+  if (claim.kind === 'extraction') {
+    // An ambiguous extraction can be accepted as an independent fact. It must
+    // never supersede a different fact merely because it shares a topic/slot.
+    const reviewed = active.find((f) => f.source?.claimId === claim.id);
+    const matching = active.find((f) => f.status === 'active' && f.topicId === topicId
+      && f.slot === slot && f.value === value && (!f.key || f.key === claim.key));
+    const factId = reviewed?.id || matching?.id || `h-cor-${claim.id}`;
+    if (!reviewed && !matching) lt.appendEvent({ ...base, id: factId, sig: `${sig}:${claim.id}` }, dir);
+    updateClaim(dir, claim.id, { status: 'confirmed', factId, confirmedAt: now, value });
+    return { ok: true, action: reviewed || matching ? 'matched' : 'created', id: factId, value };
+  }
+  const independent = ['plan', 'progress', 'event', 'task'].includes(slot);
+  const old = active.find((f) => f.status === 'active' && f.topicId === topicId && f.slot === slot
+    && (!f.key || f.key === claim.key) && (!program || !f.program || f.program === program)
+    && (!independent || f.value === value));
   if (old) {
     lt.appendEvent({
-      ev: 'supersede',
-      id: old.id,
       ...base,
+      id: old.id,
+      ev: 'supersede',
       sig,
       revision: (Number(old.versions) || 1) + 1,
       by: 'correction'
@@ -289,7 +319,7 @@ export function confirmClaim(dir = '', id = '', patch = {}) {
     return { ok: true, action: 'superseded', id: old.id, value };
   }
   const factId = lt.newId('h-cor');
-  lt.appendEvent({ ...base, id: factId, sig }, dir);
+  lt.appendEvent({ ...base, id: factId, sig: independent ? `${sig}:${factId}` : sig }, dir);
   updateClaim(dir, claim.id, { status: 'confirmed', factId, confirmedAt: now, value });
   return { ok: true, action: 'created', id: factId, value };
 }

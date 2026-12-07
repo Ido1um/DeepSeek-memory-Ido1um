@@ -3,6 +3,29 @@
 版本号约定：主版本 = 记忆算法/数据模型变更；次版本 = 向后兼容的新能力；修订号 = 修复与文案。
 历史版本（1.0–2.1.1）见仓库 Releases 页。
 
+## 3.1.3 — 2026-12-07（Rune 记忆内核独立发布）
+
+记忆引擎正式定名 **Rune**（独立于上层产品 [Lumielle（星语）](https://github.com/Ido1um/DeepSeek-memory-partner) 演进），并将 3.1.0 以来积累的 14 个核心模块与一致性修复同步至本独立仓库，经全量脱敏与 523 项测试回归验证。
+
+### 新增
+
+- **内核标识与可移植路径**（`src/local-paths.mjs`）：`package.json` 新增 `displayName: "Rune"`，路径解析改为按环境变量与宿主目录推导，消除硬编码本机目录默认值。
+- **实时投影与版本演进**（`src/projection.mjs`、`src/fact-version.mjs`）：事实卡按当前投影内容判据即时刷新，作废/恢复/裁决或属性纠正（默认 `supersede`）后下一轮注入立即可见。
+- **综合重要度评分与近同义去重**（`src/importance.mjs`、`src/value-dedupe.mjs`）：按 `score = 100 × W × R` 计算核心 / 重要 / 一般 / 边缘四档；近同义事实合并为修订事件；过期事实默认不挤占现行检索。
+- **受控夜间维护与复习体系**（`src/review.mjs`、`src/daily-review.mjs`、`src/nightly-writeback.mjs`、`src/self-mention.mjs`、`src/source-evidence.mjs`）：支持按双方真实发言与原话证据校验的夜间查漏、限定收窄与重写；按证据自然日独立计额，撤销后幂等退还额度；未来日期、生日与周期性日期锚受保护。
+- **冲突待裁决与滚动月摘要**（`src/disputes.mjs`、`src/monthly.mjs`）：自写事实与抽取器冲突自动进入 `state/disputes.jsonl` 待裁决；新增滚动月摘要（`state/monthly/rolling.md` 与 `YYYY-MM.md`），轮转交接扩展至四层结构。
+- **结构化待办与三态策略**（`src/tasks.mjs`、`src/policy.mjs`、`src/panel-prompt.mjs`）：支持待办事项管理、TTL 与年份护栏；会话策略升级为 `off / chat / full` 三态（旧 `log` 自动兼容迁移为 `chat`）。
+
+### 修复与一致性加固
+
+- **检索时钟确定性**：`src/scoring-runner.mjs` 的 `search()` 将调用方传入的 `now` 透传给 `routeQuery(q, { now })`，修复相对日期任务问法在固定时钟回放场景下回退系统实时时钟的问题。
+- **幂等重放**：同一 `itemId` 入站重放不重复计提及/命中；同一 `turnId` 窗口收尾不追加重复账本行；归档冲突改为按时间戳合并去重而非静默覆盖。
+- **安全边界**：媒体相对路径严格校验防越界；`claims.confirmClaim` 修复 `supersede` 事件类型被覆盖的问题。
+
+### 验证
+
+- 全量单元与集成测试 **523 / 523 通过**（`npm test`）；隐私与密钥扫描 0 命中（`npm run scan:secrets`）。
+
 ## 3.1.0 — 2026-11-05
 
 在 3.0 的分层之上，把「记忆」从只读投影推进到**可写、可查、可核对**：她自己能记、能改，检索按问法而不是按字面，图片和课表也有结构化落点。数据格式只增不改，3.0 库直接可用。
@@ -62,14 +85,14 @@ Beta 2 只做一件事：**把事实的时间放回它被说出口的那一刻**
 ### 新增
 
 - **事实时间锚**（`src/timeparse.mjs`）：解析「今晚 / 明天 / 上周三 / 11 月 2 日 / 三天后 / 每天」，产出 `dates[]`、`validUntil`、`phrase` 与 `who`（时间词前后 10 字判断说的是谁），时区固定 `+08:00`。
-- **生日结构字段**：事实可带 `birthday: { y, m, d, key: 'MM-DD', yearly, who }`，`parseBirthday()` 支持「2007 年 9 月 5 日」「11 月 2 日」「11-02」，`birthdayWho()` 按主语判断属于用户还是助手；句子里同时出现两个人时以助手为准。
+- **生日结构字段**：事实可带 `birthday: { y, m, d, key: 'MM-DD', yearly, who }`，`parseBirthday()` 支持「1999 年 6 月 18 日」「3 月 15 日」「03-15」，`birthdayWho()` 按主语判断属于用户还是助手；句子里同时出现两个人时以助手为准。
 - **迁移脚本**：`scripts/migrate-timefields.mjs`（按情境段轮次反查每句话的时间锚，查不到标 `timeUnknown`）与 `scripts/migrate-birthday.mjs`（把文案里的生日补成结构字段，幂等、只追加 `ev:'update'`、写前备份）。
 - **验收自检**：`scripts/acceptance-check.mjs`，把数据目录复制到临时目录后逐项检查注入、轮转、卡面、检索、生日字段等 15 项，只读真源。
 
 ### 变更
 
 - `materialize()` 用 `at = saidAt || createdAt` 派生事实时间与 `expired`，不再拿写库时间当事实时间。
-- 事实卡：过期事实移出「现在」区，每个根主题末尾单列一行「旧事：MM-DD …；…」（最多 3 件）；生日按 `birthday` 字段渲染成「生日：2007年9月5日」，同一人同月日自动去重。
+- 事实卡：过期事实移出「现在」区，每个根主题末尾单列一行「旧事：MM-DD …；…」（最多 3 件）；生日按 `birthday` 字段渲染成「生日：1999年6月18日」，同一人同月日自动去重。
 - 检索：`scoring-runner` 增加槽位提示（生日/出生/寿辰 → `birthday`）与 `whoHint`（问「主人/我」优先用户，问「她/助手」优先助手）；检索结果里的旧事标「旧事 · MM-DD」。
 - 过期判定不再把生日算进去——生日每年都会回来。
 

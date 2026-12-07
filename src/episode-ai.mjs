@@ -9,8 +9,7 @@
 // - 输出严格 JSON，解析失败就当没摘要（保留原标题），绝不编造。
 // - 每次日终最多 cfg.maxPerDay 段，按时间从旧到新补齐，成本可控。
 import { requestModel } from './model.mjs';
-import { readEpisodes, upsertEpisodes, applySummary } from './episode.mjs';
-import { readTurns, readWindowText } from './window.mjs';
+import { readEpisodes, upsertEpisodes, applySummary, episodeTurns } from './episode.mjs';
 
 const SYSTEM = [
   '你是「助手」的情境索引器。下面是用户和她的一段 QQ 聊天。',
@@ -30,15 +29,10 @@ function clip(text, n) {
 
 /** 从窗口账本拼这段的净对话（用户原话 + 她发出的话 + 她的想法）。 */
 export function episodeTranscript(dir, ep, { maxChars = 6000 } = {}) {
-  const sid = String(ep?.sessionId || '');
   const from = Number(ep?.turnFrom) || 0;
-  const to = Number(ep?.turnTo) || 0;
   let rows = [];
   try {
-    rows = readTurns(dir, sid).filter((r) => {
-      const t = Number(r.turn) || 0;
-      return t >= from && t <= to;
-    });
+    rows = episodeTurns(dir, ep).rows;
   } catch {
     rows = [];
   }

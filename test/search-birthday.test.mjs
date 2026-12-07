@@ -25,9 +25,9 @@ const FACTS = [
     topicId: 't-identity',
     slot: 'birthday',
     about: 'user',
-    value: '用户 2007 年 9 月 5 日生，示例省份人',
-    text: '用户 2007 年 9 月 5 日生，示例省份人',
-    birthday: { y: 2007, m: 9, d: 5, key: '09-05', yearly: true, who: 'owner' }
+    value: '用户 1999 年 6 月 18 日生，示例省份人',
+    text: '用户 1999 年 6 月 18 日生，示例省份人',
+    birthday: { y: 1999, m: 6, d: 18, key: '06-18', yearly: true, who: 'owner' }
   }),
   fact({
     id: 'bd-bot',
@@ -54,7 +54,7 @@ test('问「生日」时，用户那条即使文案里没有「生日」两个�
   const rows = search({ query: '用户什么时候过生日', facts: FACTS, limit: 5 });
   assert.ok(rows.length >= 1);
   assert.equal(rows[0].id, 'bd-owner');
-  assert.equal(rows[0].birthday.key, '09-05');
+  assert.equal(rows[0].birthday.key, '06-18');
 });
 
 test('问「生日」时只返回生日槽位，不把器材带进来', () => {

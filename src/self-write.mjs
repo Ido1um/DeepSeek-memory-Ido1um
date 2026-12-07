@@ -20,11 +20,14 @@ import {
   classifyFact
 } from './topics.mjs';
 import { parseTime, parseBirthday, birthdayWho } from './timeparse.mjs';
+import { parseDue } from './due.mjs';
 import { extractEntities } from './entities.mjs';
 import { readTurns } from './window.mjs';
+import { similarValue } from './value-dedupe.mjs';
 
 export const SELF_WRITE_DEFAULTS = {
   enabled: true,
+  dailyLimitEnabled: true,
   maxPerDay: 5,
   maxTotal: 300,
   maxValueChars: 60,
@@ -37,6 +40,7 @@ export function normalizeSelfWrite(raw = {}) {
   const out = { ...SELF_WRITE_DEFAULTS };
   if (raw && typeof raw === 'object') {
     if (raw.enabled === false) out.enabled = false;
+    if (raw.dailyLimitEnabled === false) out.dailyLimitEnabled = false;
     for (const k of ['maxPerDay', 'maxTotal', 'maxValueChars', 'maxTextChars', 'initialI']) {
       const n = Number(raw[k]);
       if (Number.isFinite(n) && n > 0) out[k] = n;
@@ -158,7 +162,7 @@ export function validateSelfWrite(input, { dir = '', now = Date.now(), cfg } = {
     src = { kind: 'window', sessionId: String(input.sessionId), turnFrom: Number(input.turn), turnTo: Number(input.turn), quote: quote.slice(0, 200), sha1: crypto.createHash('sha1').update(norm(quote)).digest('hex') };
   }
   const stats = selfStats(dir, now);
-  if (stats.today >= c.maxPerDay) return { ok: false, code: 'quota-day', message: `今天已经写了 ${stats.today} 条（上限 ${c.maxPerDay}）` };
+  if (c.dailyLimitEnabled && stats.today >= c.maxPerDay) return { ok: false, code: 'quota-day', message: `今天已经写了 ${stats.today} 条（上限 ${c.maxPerDay}）` };
   if (stats.total >= c.maxTotal) return { ok: false, code: 'quota-total', message: `总量已到上限 ${c.maxTotal} 条` };
   return {
     ok: true,
@@ -190,6 +194,16 @@ export function writeSelfFact(input = {}, { dir = '', key = '', now = Date.now()
   const dates = birthday
     ? [{ date: birthday.y ? `${birthday.y}-${birthday.key}` : '', kind: 'birthday', who: bWho, yearly: true, phrase: birthday.phrase }]
     : tp.dates;
+  // 3.1.1 M4：她写「要交/要做/截止」这类事时，能解析出日期就写成待办。
+  const TASK_HINT = /要交|要写|要做|要做完|得交|得做|截止|deadline|别忘了|别忘记|提醒我|要考|考试|答辩|报名|缴费|提交|ddl/i;
+  let taskFields = {};
+  if (TASK_HINT.test(`${v.value || ''} ${v.text || ''}`)) {
+    const d = parseDue(`${v.value || ''} ${v.text || ''}`, saidAt);
+    // 只收半年内的日期：学期开始日、生日、往年旧事都不是待办。
+    if (d && d.dueAt && d.dueAt >= saidAt - 86400e3 && d.dueAt <= saidAt + 180 * 86400e3) {
+      taskFields = { task: true, due: d.due, dueAt: d.dueAt, duePhrase: d.phrase || '' };
+    }
+  }
 
   const facts = lt.materialize(lt.readEvents(dir).rows, lt.readInvalidated(dir), now);
   const same = facts.filter((f) => f.status === 'active' && f.topicId === v.topicId && f.slot === v.slot);
@@ -207,7 +221,8 @@ export function writeSelfFact(input = {}, { dir = '', key = '', now = Date.now()
     timeConfidence: tp.confidence || 0,
     author: 'self',
     voice: 'first',
-    at: now
+    at: now,
+    ...taskFields
   };
   if (birthday) {
     common.birthday = { ...birthday, who: bWho };
@@ -217,6 +232,36 @@ export function writeSelfFact(input = {}, { dir = '', key = '', now = Date.now()
   if (sameValue) {
     return { ok: true, action: 'duplicate', fact: sameValue, message: '这条已经在了，没重复写' };
   }
+
+  // 同义改写：同一件事她写过一次，再说一遍时换了个说法，不再新增一条。
+  // 抽取版已经占了同义位时也不重复写，避免「一件小事两版并存」。
+  const twin = same.find((f) => similarValue(f.value, v.value, { slot: v.slot }));
+  if (twin) {
+    if (twin.author !== 'self') {
+      return { ok: true, action: 'duplicate', fact: twin, message: '这条已经在了（抽取记录），没重复写' };
+    }
+    const mergedValue = String(twin.value || '').length >= v.value.length ? twin.value : v.value;
+    const mergedText = String(twin.text || '').length >= String(v.text || '').length ? twin.text : v.text;
+    lt.appendEvent({
+      ev: 'revise',
+      id: twin.id,
+      value: mergedValue,
+      text: mergedText.slice(0, c.maxTextChars),
+      by: 'self',
+      at: now,
+      source: { model: 'self', sessionId: String(input.sessionId || ''), turn: Number(input.turn) || 0 },
+      ...(v.src ? { src: v.src } : {}),
+      ...(tp.validUntil ? { validUntil: tp.validUntil } : {})
+    }, dir);
+    const updated = lt.materialize(lt.readEvents(dir).rows, lt.readInvalidated(dir), now).find((f) => f.id === twin.id) || twin;
+    return {
+      ok: true,
+      action: 'merged',
+      fact: updated,
+      message: `已并入原有记录：${v.topicName} / ${SLOT_LABEL[v.slot] || v.slot}`
+    };
+  }
+
 
   if (SINGLE_VALUE_SLOTS.has(v.slot)) {
     const target = existingSelf || same[0] || null;
@@ -270,6 +315,7 @@ export function writeSelfFact(input = {}, { dir = '', key = '', now = Date.now()
     timeConfidence: tp.confidence || 0,
     author: 'self',
     voice: 'first',
+    ...taskFields,
     ...(birthday ? { birthday: { ...birthday, who: bWho } } : {}),
     ...(entities ? { entities } : {}),
     status: 'active'
@@ -296,7 +342,7 @@ export function shouldSkipExtract(dir, { topicId = '', slot = '', value = '' } =
   const same = facts.filter((f) => f.status === 'active' && f.author === 'self' && f.topicId === topicId && f.slot === slot);
   if (!same.length) return { skip: false };
   if (SINGLE_VALUE_SLOTS.has(slot)) return { skip: true, reason: 'self', id: same[0].id };
-  const dup = same.find((f) => norm(f.value) === norm(value));
+  const dup = same.find((f) => similarValue(f.value, value, { slot }));
   if (dup) return { skip: true, reason: 'self', id: dup.id };
   return { skip: false };
 }

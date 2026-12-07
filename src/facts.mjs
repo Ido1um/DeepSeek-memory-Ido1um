@@ -67,7 +67,9 @@ const PATTERNS = [
   {
     key: 'skill',
     label: '在学',
-    re: /(在学(?!校|院|期|生|的)|正在学|开始学|学会|学习)/,
+    re: /(在学(?!校|院|期|生|的|习)|正在学|开始学|学会|学习(?!上|中|过|的|了|时|氛|压|成|计|方|效|状|阶))/,
+    // 「聊了太多学习上的事」这种不是技能：值以方位/助词开头一律不当技能。
+    valueGuard: (v) => !/^(上的|中的|过的|的|了|着|是|和|跟|与)/.test(v) && !/^[校院期生的]/.test(v),
   },
   {
     // 宠物可以有多只：按「宠物 + 名字/种类」做键，不然养第二只会被当成同一只
@@ -314,6 +316,7 @@ export function extractHardFacts(text = '') {
       if (/[吗呢吧什么怎么]/.test(value)) continue;
     }
     if (!value || VERBY_VALUE.test(value)) continue;
+    if (p.valueGuard && !p.valueGuard(value)) continue;
     // 「在学校/在学院/在学期/在学员/在学的…」不是技能；正则已挡，这里兜一道值检查
     if (p.key === 'skill' && /^[校院期生的]/.test(value)) continue;
     if (p.key === 'name' && sub.about === 'bot') {

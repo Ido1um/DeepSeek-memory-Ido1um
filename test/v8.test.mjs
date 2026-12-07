@@ -1,5 +1,5 @@
 // v8 批 1：溯源字段（quote / topic / source）+ 版本链（supersede）
-// 铁律：`versioning` 不传 = 关闭。关闭时行为与今天一致（改口不会覆盖旧值）。
+// 铁律：`versioning` 不传 = 默认开启（2.3.3 起）；显式 false 关闭时行为与旧版一致（改口不会覆盖旧值）。
 import { test } from 'node:test';
 import { strict as assert } from 'node:assert';
 import fs from 'node:fs';
@@ -97,16 +97,31 @@ test('materialize：保留 quote / topic / source，老行缺字段不炸', () =
   assert.equal(legacyRow.versions, 1);
 });
 
-test('versioning 关闭（默认）：改口只加提及，旧值不变', () => {
+test('versioning 显式关闭：改口只加提及，旧值不变', () => {
+  const dir = tmpDir();
+  const ts = Date.now();
+  recordInbound({ key: 'private:10001', text: '我生日是 9 月 5 日', ts, scoring: { mode: 'write', versioning: false }, dir });
+  recordInbound({ key: 'private:10001', text: '我生日 3 月 15 日', ts: ts + 1000, scoring: { mode: 'write', versioning: false }, dir });
+
+  const out = search({ query: '生日', dir, scoring: { mode: 'write', versioning: false } });
+  assert.equal(out.length, 1);
+  assert.equal(out[0].value.replace(/\s+/g, ''), '9月5日');
+  assert.equal(out[0].versions, 1);
+});
+
+test('versioning 默认开启（2.3.3 起）：改口写入 supersede，检索拿到新值', () => {
   const dir = tmpDir();
   const ts = Date.now();
   recordInbound({ key: 'private:10001', text: '我生日是 9 月 5 日', ts, scoring: { mode: 'write' }, dir });
   recordInbound({ key: 'private:10001', text: '我生日 3 月 15 日', ts: ts + 1000, scoring: { mode: 'write' }, dir });
 
+  const events = lt.readEvents(dir).rows;
+  assert.ok(events.some((e) => e.ev === 'supersede'), '默认应当写入 supersede 事件');
+
   const out = search({ query: '生日', dir, scoring: { mode: 'write' } });
   assert.equal(out.length, 1);
-  assert.equal(out[0].value.replace(/\s+/g, ''), '9月5日');
-  assert.equal(out[0].versions, 1);
+  assert.equal(out[0].value.replace(/\s+/g, ''), '3月15日');
+  assert.equal(out[0].versions, 2);
 });
 
 test('versioning 打开：改口写入 supersede，检索拿到新值 + 版本数', () => {

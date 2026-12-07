@@ -6,7 +6,7 @@
 /**
  * @typedef {Object} MemoryHost
  * @property {(msg: string) => void} log
- * @property {() => string[]} listSessions           有映射的 key（[private:10001]）
+ * @property {() => string[]} listSessions           有映射的 key（[private:<OWNER_QQ>]）
  * @property {(key: string) => string} getSessionId  当前映射的 DSH 会话 id
  * @property {(key: string) => boolean} retireSession 把旧会话退役
  * @property {(key: string) => boolean} isBusy       prompt 正在跑/排队

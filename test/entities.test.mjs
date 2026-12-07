@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { extractEntities, mergeEntities, normalizeEntities, entitiesLine } from '../src/entities.mjs';
 
 test('extractEntities：人名/机构/地名各自收', () => {
-  const e = extractEntities('用户 2007 年 9 月 5 日生，示例省份人，高考考入示例学院核科学与技术学院应用物理');
+  const e = extractEntities('用户 1999 年 6 月 18 日生，示例省份人，高考考入示例学院核科学与技术学院应用物理');
   assert.deepEqual(e.people, ['用户']);
   assert.ok(e.orgs.includes('示例学院'));
   assert.ok(e.places.includes('示例省份'));

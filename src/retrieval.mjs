@@ -88,12 +88,21 @@ export function readRecentEpisodes(dir, { now = Date.now(), days = 7 } = {}) {
     .sort((a, b) => toMs(b.atTo) - toMs(a.atTo));
 }
 
+function episodeRef(ep) {
+  const sid = String(ep.sessionId || '').replace(/^session-/, '').slice(0, 8);
+  const from = Number(ep.turnFrom) || 0;
+  return sid && from ? `ep-${sid}-${from}` : '';
+}
+
 function episodeLine(ep, max) {
   const day = String(ep.day || '').slice(5);
-  const title = clip(ep.title || '', 40);
-  const scene = clip(ep.scene || '', Math.max(20, max - 24));
-  if (!title && !scene) return '';
-  return `· [${day}] ${title}${scene ? `：${scene}` : ''}`;
+  const ref = episodeRef(ep);
+  const tail = ref ? `（#${ref}）` : '';
+  const budget = Math.max(20, max - tail.length);
+  const title = clip(ep.title || '', Math.min(40, budget));
+  const scene = clip(ep.scene || '', Math.max(20, budget - title.length - 1));
+  if (!title && !scene) return tail ? `· [${day}]${tail}` : '';
+  return `· [${day}] ${title}${scene ? `：${scene}` : ''}${tail}`;
 }
 
 
@@ -290,6 +299,7 @@ export function isSalient(row, dir = '') {
 }
 
 export function retrievalLine(row, dir = '') {
+  if (row?.lastRewriteAt && row.text) return `· [${row.tier}] ${String(row.text).slice(0, 120)}`;
   // 过期的事实不隐藏，但必须读起来像「旧事」，不能像现在。
   if (row && row.expired) {
     const d = row?.dates?.[0]?.date || (row?.saidAt ? new Date(Number(row.saidAt) + 8 * 3600e3).toISOString().slice(0, 10) : '');

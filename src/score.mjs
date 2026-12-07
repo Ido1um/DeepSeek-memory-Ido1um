@@ -42,6 +42,10 @@ export const SCORING_DEFAULTS = Object.freeze({
   // v8 分类稳定度：不写的类走 halfLifeDays；pref 单独给 90 天；chat 只活半天
   classStability: { rule: null, persona: null, identity: null, event: null, task: null, pref: 90, note: null, chat: 0.5 },
   suggestInvalidateAt: 3, // 3 次建议作废
+
+  // 2026-11-11：检索排序是否改用「统一重要度分」。默认 false = 保留旧公式，
+  // 面板/工具可先看分数，确认后再打开；打开后档位不再单独 ×1000。
+  ranking: { applyToSearch: false, scoreWeight: 4 },
 });
 
 export const SECOND = 1000;
@@ -85,6 +89,11 @@ export function normalizeConfig(patch = {}) {
       if (pos(v.hits) != null) merged.hits = pos(v.hits);
       if (pos(v.score) != null) merged.score = pos(v.score);
       c.promote = merged;
+    } else if (k === 'ranking' && typeof v === 'object') {
+      const merged = { ...c.ranking, ...v };
+      merged.applyToSearch = Boolean(v.applyToSearch);
+      merged.scoreWeight = pos(v.scoreWeight) != null ? pos(v.scoreWeight) : c.ranking.scoreWeight;
+      c.ranking = merged;
     } else if (k in SCORING_DEFAULTS && typeof SCORING_DEFAULTS[k] === typeof v) {
       // 数值键必须是正有限数，否则回落默认（防止 0 / 负数把衰减算崩）
       if (typeof v === 'number' && !(Number.isFinite(v) && v > 0)) continue;
@@ -132,7 +141,7 @@ export function stabilityOf(fact = {}, cfg = SCORING_DEFAULTS) {
     if (v === null) {
       if (cls !== 'note') return Infinity;
     } else if (v === Infinity) return Infinity;
-    else if (Number.isFinite(v) && v > 0) return Math.min(cfg.sMaxDays, v);
+    else if (Number.isFinite(v) && v > 0) return Math.min(cfg.sMaxDays, cls === 'pref' ? Math.max(v, Number(fact.s) || 0) : v);
   }
   if (Number.isFinite(fact.s) && fact.s > 0) return Math.min(cfg.sMaxDays, fact.s);
   const base = cfg.halfLifeDays[fact.tier] ?? cfg.halfLifeDays.general;
@@ -183,6 +192,7 @@ export function applyMention(fact = {}, at = Date.now(), opts = {}) {
     s: nextS === Infinity ? undefined : round2(nextS),
     hits: (fact.hits ?? 0) + 1,
     sameDayHits: n,
+    supportDays: (fact.supportDays ?? 1) + (same ? 0 : 1),
     lastHitAt: at,
     lastAt: at,
   };
@@ -212,15 +222,20 @@ export function nextReviewAt(fact = {}, cfg = SCORING_DEFAULTS) {
 
 /** 档位迁移：先看升档，再看降档/过期。 */
 export function tierAfter(fact = {}, now = Date.now(), cfg = SCORING_DEFAULTS) {
-  if (fact.tier === 'hard') return 'hard';
+  if (fact.tier === 'hard' || fact.manual || fact.reviewPinned || fact.author === 'correction') return fact.tier || 'general';
   // 待办（class=task）：截止日过去 taskTtlDays 天还没结掉 → 软删。
   // 不软删的话 task 类 stability 是 Infinity，会永远 active、永远进「进行中」，过期提醒又不会发。
+  const dueAt = Number(fact.dueAt) || 0;
+  const taskTtl = (Number(cfg.taskTtlDays) || 7) * DAY;
   if (fact.task) {
-    const dueAt = Number(fact.dueAt) || 0;
-    if (dueAt && now > dueAt + (Number(cfg.taskTtlDays) || 7) * DAY) return 'expired';
+    if (dueAt && now > dueAt + taskTtl) return 'expired';
   }
+  // 2026-11-07：截止日还没到的待办不受「久未提及」的年龄 TTL 管。
+  // 之前 11-09 的待办因为 10-30 被降成 temp、7 天后按 tempTtlDays 判死，
+  // 到期前 3 天就从卡里消失了。到期前的待办只按分数决定档位，不按天数判过期。
+  const taskPending = Boolean(fact.task) && dueAt > now;
   const score = scoreOf(fact, now, cfg);
-  const hits = fact.hits ?? 0;
+  const hits = fact.supportDays ?? fact.hits ?? 0;
   const days = daysSince(fact.lastHitAt ?? fact.lastAt ?? fact.since, now);
 
   // 事件有时效：超过 eventTtlDays 就软删。事件类 S=Infinity，
@@ -235,12 +250,35 @@ export function tierAfter(fact = {}, now = Date.now(), cfg = SCORING_DEFAULTS) {
   if (fact.tier === 'long') {
     return days > cfg.demoteLongAfterDays ? 'general' : 'long';
   }
-  // 临时：太久没提 → 过期（软删）
+  // 临时：太久没提 → 过期（软删）；未到期的待办不过期
   if (fact.tier === 'temp') {
+    if (taskPending) return 'temp';
     return days > cfg.tempTtlDays ? 'expired' : 'temp';
   }
-  // 一般：掉到阈值以下 → 临时
+  // 一般：掉到阈值以下 → 临时；未到期的待办不降档（否则会被 temp TTL 顺手带走）
+  if (taskPending) return 'general';
   return score < cfg.generalToTemp ? 'temp' : 'general';
+}
+
+/**
+ * 为什么过期——和 tierAfter 的分支一一对应。
+ * 之前 settle 只看「有 dueAt 就是 task-overdue」，导致被 temp TTL 判死的待办也记成 task-overdue，
+ * 事后没法分辨到底是哪种规则带走的。
+ */
+export function expireReasonOf(fact = {}, now = Date.now(), cfg = SCORING_DEFAULTS) {
+  const dueAt = Number(fact.dueAt) || 0;
+  if (fact.task && dueAt) {
+    const taskTtl = (Number(cfg.taskTtlDays) || 7) * DAY;
+    if (now > dueAt + taskTtl) return 'task-overdue';
+  }
+  if (fact.class === 'event') {
+    const ttl = Number(fact.ttlDays ?? cfg.eventTtlDays) || 7;
+    const days = daysSince(fact.lastHitAt ?? fact.lastAt ?? fact.since, now);
+    if (days > ttl) return 'event-ttl';
+  }
+  const days = daysSince(fact.lastHitAt ?? fact.lastAt ?? fact.since, now);
+  if (fact.tier === 'temp' && days > cfg.tempTtlDays) return 'temp-ttl';
+  return 'expired-other';
 }
 
 /** 降级时把 S 收回到目标档的 floor，避免“一降就归零”。 */

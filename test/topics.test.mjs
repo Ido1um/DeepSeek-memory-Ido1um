@@ -101,7 +101,7 @@ test('refinePlacement：只纠正明显放错的，已经对的返回 null', () 
   assert.equal(fix.topicId, 't-study');
   assert.equal(fix.slot, 'event');
   assert.equal(refinePlacement({ value: '用户课业：光学' }, { topicId: 't-study', slot: 'event' }), null);
-  assert.equal(refinePlacement({ value: '生日 2007-09-05' }, { topicId: 't-identity', slot: 'birthday' }), null);
+  assert.equal(refinePlacement({ value: '生日 1999-06-18' }, { topicId: 't-identity', slot: 'birthday' }), null);
 });
 
 test('topics：默认主题自带槽位标签，词表一致', () => {

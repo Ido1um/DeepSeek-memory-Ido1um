@@ -8,6 +8,7 @@ import path from 'node:path';
 import * as card from './card.mjs';
 import * as policy from './policy.mjs';
 import * as token from './token.mjs';
+import { ownerQQ } from './config.mjs';
 import { paths, readInvalidated, readJsonl, readShadow, readShadowStats } from './longterm.mjs';
 import { unknownScoringKeys } from './score.mjs';
 import { storageReport, summarizeStorage } from './storage.mjs';
@@ -100,8 +101,8 @@ export function checkDataDir(dir, { config = {}, modelWindow = 0 } = {}) {
 
   // 5) 策略与墓碑
   const st = policy.readPolicyState(dir);
-  const ownerKey = `private:${config.ownerQQ || '10001'}`;
-  const states = policy.listStates([ownerKey], { config: config.policy || {}, state: st });
+  const owner = ownerQQ(config);
+  const states = policy.listStates(owner ? [`private:${owner}`] : [], { config: config.policy || {}, state: st, ownerKey: owner ? `private:${owner}` : '' });
   checks.push(check('会话策略可解析', states.length > 0, states.map((s) => `${s.key}=${s.state}`).join(', ')));
   const tombIds = Object.keys(readInvalidated(dir));
   // 墓碑必须能找到原文：找不到就是孤儿墓碑（sidecar 被手改坏 / 事件被截断）。

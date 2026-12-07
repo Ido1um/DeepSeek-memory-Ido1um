@@ -97,16 +97,40 @@ export function normalizeV10(raw) {
   return c;
 }
 
-// 配置放在数据目录的 v10.json：改完即生效（按 mtime 缓存），不用重启桥接。
+// 配置放在数据目录：3.1.2 起叫 activation.json（原 v10.json 继续兼容读取，便于回滚）。
+// 改完即生效（按 mtime 缓存），不用重启桥接。
 const cache = new Map();
-export function loadV10(dir = '') {
-  const file = path.join(dir || '.', 'v10.json');
-  let mtime = 0;
-  try {
-    mtime = fs.statSync(file).mtimeMs;
-  } catch {
-    return V10_DEFAULTS;
+/**
+ * Drop the parsed-config cache for a directory. Writers must call this after
+ * replacing activation.json: on Windows two writes can share the same mtime in
+ * milliseconds, so the mtime check alone would keep serving the old config.
+ */
+export function invalidateV10(dir = '') {
+  const base = path.resolve(dir || '.');
+  for (const key of [...cache.keys()]) {
+    if (path.resolve(key).startsWith(base + path.sep) || path.resolve(key) === path.join(base, 'activation.json')) cache.delete(key);
   }
+}
+export function activationPath(dir = '') {
+  return path.join(dir || '.', 'activation.json');
+}
+export function loadV10(dir = '') {
+  const base = dir || '.';
+  // 固定优先级：activation.json 存在就用它；否则回落旧 v10.json。
+  // 不按 mtime 比新旧——避免旧文件被误编辑后悄悄盖掉新配置。
+  const candidates = [activationPath(base), path.join(base, 'v10.json')];
+  let file = '';
+  let mtime = 0;
+  for (const f of candidates) {
+    try {
+      mtime = fs.statSync(f).mtimeMs;
+      file = f;
+      break;
+    } catch {
+      /* 文件不存在就试下一个 */
+    }
+  }
+  if (!file) return V10_DEFAULTS;
   const hit = cache.get(file);
   if (hit && hit.mtime === mtime) return hit.cfg;
   let raw = null;

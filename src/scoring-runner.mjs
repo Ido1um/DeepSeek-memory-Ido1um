@@ -20,14 +20,17 @@ import {
   mentionGain,
   applyMention,
   tierAfter,
+  expireReasonOf,
   demoted,
   describe,
   round2
 } from './score.mjs';
 import * as lt from './longterm.mjs';
 import { routeQuery, routeScore } from './route.mjs';
+import { similarValue } from './value-dedupe.mjs';
 import { writeGate } from './gate.mjs';
 import { attrsOf, fragmentsOf, loadV10, normalizeV10, activationOf, qValueOf, qLevelOf, qLabelOf, detailOf, emotionOf, consolidationOf, interferenceOf, explain as v10Explain, passesSalience } from './v10.mjs';
+import { importanceScore, weightOf } from './importance.mjs';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -38,8 +41,14 @@ export function normalizeScoring(raw) {
   const c = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
   const mode = MODES.includes(String(c.mode)) ? String(c.mode) : 'shadow';
   // v8 版本链默认关闭：关闭时检索行为与今天完全一致（同主题多条都会返回）
-  return { ...normalizeConfig(c), mode, versioning: c.versioning === true };
+  // 3.1.2 R1「规则收敛」默认关闭：打开后边规则只留即时硬事实与「记住…」，
+  // 其余（爱好/器材/偏好/事件/里程碑）交给情境抽取补，避免 2.1 规则与 entry 双写。
+  return { ...normalizeConfig(c), mode, versioning: c.versioning !== false, converge: c.converge === true };
 }
+
+// R1 规则收敛：保留的即时硬事实（生日/名字/称呼/住处/工作/技能/宠物）。
+// 这些是「当天就要能用」的字段；其余规则候选在 converge=true 时丢弃，由 episode 抽取补。
+const CONVERGE_KEEP_PATTERNS = new Set(['birthday', 'name', 'nickname', 'residence', 'job', 'school', 'skill', 'pet']);
 
 function sigOf(about, pattern, extra = '') {
   const base = `${about || 'user'}:${pattern || 'note'}`;
@@ -71,6 +80,9 @@ export function normalizeNote(text = '') {
 
 /** 日程/承诺类动作词：没有这些词就不当待办（避免「明天要吃饭」这种噪声）。 */
 const TASK_ACTION = /(交|考试|作业|报告|面试|开会|上课|值班|体检|去医院|报名|提交|答辩|汇报|见面|约好|截止|deadline|复习|预习)/i;
+// 待办只认「半年内」的日期：2026-11-05 的教训是「这学期 8 月 31 号开始」被算成 2027-08-31，
+// 远到不可能是待办。超过半年的日期多半是学期/生日/年份这类信息，不进待办通道。
+const TASK_HORIZON_MS = 180 * 86400e3;
 
 /**
  * 一条入站文本值不值得记：抽硬事实；抽不到但明确说「记住」→ 记一条备注；
@@ -79,6 +91,9 @@ const TASK_ACTION = /(交|考试|作业|报告|面试|开会|上课|值班|体�
  */
 export function classify(text, cfg = SCORING_DEFAULTS, opts = {}) {
   const t = String(text ?? '').trim();
+  // S3（2.3.5）：相对日期与待办窗口一律以调用方传入的时点为准（recordInbound 传 ts），
+  // 固定时钟/回放/补算时不得回退到 Date.now()。
+  const now = Number.isFinite(Number(opts?.now)) && Number(opts.now) > 0 ? Number(opts.now) : Date.now();
   const signals = detectSignals(t);
   const candidates = [];
   if (!t) return { signals, candidates };
@@ -121,6 +136,8 @@ export function classify(text, cfg = SCORING_DEFAULTS, opts = {}) {
       about,
       subject,
       pattern,
+      // R1 收敛用英文键（facts.mjs 的 f.key），pattern 是中文标签
+      patternKey: f.key || f.pattern || 'fact',
       label: f.label || '',
       value: f.value || '',
       text: t.slice(0, 200),
@@ -138,7 +155,7 @@ export function classify(text, cfg = SCORING_DEFAULTS, opts = {}) {
     const sig = sigOf(q.about, 'first', shortHash(value));
     candidates.push({
       sig, topic: topicOf(t, { about: q.about, pattern: 'first', sig }),
-      about: q.about, pattern: 'first', label: '首次', value,
+      about: q.about, pattern: 'first', patternKey: 'first', label: '首次', value,
       text: t.slice(0, 200), quote: q.quote || t.slice(0, 200),
       class: 'event', tier: 'long', I: 0.8, confidence: 0.8
     });
@@ -154,6 +171,7 @@ export function classify(text, cfg = SCORING_DEFAULTS, opts = {}) {
         topic: topicOf(t, { about: ms.about, pattern: 'first', sig }),
         about: ms.about,
         pattern: 'first',
+        patternKey: 'first',
         label: '首次',
         value,
         text: t.slice(0, 200),
@@ -168,7 +186,7 @@ export function classify(text, cfg = SCORING_DEFAULTS, opts = {}) {
 
   if (!candidates.length && signals.explicitRemember) {
     const about = 'user';
-    const due = parseDue(t); // 「下下个星期一要交…」→ 2026-11-09；解不出就保持普通备注
+    const due = parseDue(t, now); // 「下下个星期一要交…」→ 2026-11-09；解不出就保持普通备注
     const core = normalizeNote(t);
     const basis = `${core.length >= 4 ? core : t}${due && due.due ? `|${due.due}` : ''}`;
     const sig = sigOf(about, 'note', shortHash(basis));
@@ -179,6 +197,7 @@ export function classify(text, cfg = SCORING_DEFAULTS, opts = {}) {
       topic: topicOf(t, { about, pattern: 'note', sig }),
       about,
       pattern: 'note',
+      patternKey: 'note',
       label: '备注',
       value: t.slice(0, 120),
       text: t.slice(0, 200),
@@ -187,7 +206,11 @@ export function classify(text, cfg = SCORING_DEFAULTS, opts = {}) {
       tier: 'general',
       I: importanceOf({ explicitRemember: true }, cfg),
       confidence: confidenceOf('note'),
-      ...(due && due.dueAt > Date.now() - 12 * 3600e3
+      // R1：显式「记住…」不受收敛影响——这是用户当面的叮嘱，属于即时硬事实。
+      explicitRemember: true,
+      ...(due && due.dueAt > now - 12 * 3600e3
+        && due.dueAt <= now + TASK_HORIZON_MS
+        && TASK_ACTION.test(t)
         ? { task: true, due: due.due, dueAt: due.dueAt, duePhrase: due.phrase }
         : {})
     });
@@ -199,10 +222,10 @@ export function classify(text, cfg = SCORING_DEFAULTS, opts = {}) {
   // 过去的日期不该生成待办，它只是一句回忆，正确去处是备注或事件。
   const TASK_QUESTION = /(是不是|要不要|会不会|有没有|能不能|该不该)/;
   if (!candidates.length) {
-    const due = parseDue(t);
+    const due = parseDue(t, now);
     const pastGrace = 12 * 3600e3;
-    const isPast = due && due.dueAt ? due.dueAt < Date.now() - pastGrace : false;
-    if (due && due.dueAt && !isPast && TASK_ACTION.test(t) && !isMeta(t) && !isQuestion(t) && !TASK_QUESTION.test(t)) {
+    const isPast = due && due.dueAt ? due.dueAt < now - pastGrace : false;
+    if (due && due.dueAt && !isPast && due.dueAt <= now + TASK_HORIZON_MS && TASK_ACTION.test(t) && !isMeta(t) && !isQuestion(t) && !TASK_QUESTION.test(t)) {
       const about = 'user';
       const core = t.replace(/^(记住|别忘了|提醒我)/, '').trim().slice(0, 60);
       const sig = sigOf(about, 'task', shortHash(normalizeNote(core) + `|${due.due}`));
@@ -211,6 +234,7 @@ export function classify(text, cfg = SCORING_DEFAULTS, opts = {}) {
         topic: `${about}:task:${due.due}`,
         about,
         pattern: 'task',
+        patternKey: 'task',
         label: '待办',
         value: core,
         text: t.slice(0, 200),
@@ -251,10 +275,25 @@ export function recordInbound({ key = '', text = '', ts = Date.now(), scoring, d
   if (mode === 'off') return { mode, added: [], mentioned: [], skipped: 'off' };
   const v10cfg = v10raw && typeof v10raw === 'object' ? normalizeV10(v10raw) : loadV10(dir);
 
-  const { signals, candidates } = classify(text, cfg, { attrs: v10cfg.enabled === true, fragmentsMax: v10cfg.fragmentsMax });
+  // 3.1.2 R3：不再派生 D/E/C 属性与 fragments（v10 只保留激活值排序/注入门槛/总开关）。
+  // S3（2.3.5）：classify 的相对日期/待办窗口以这条消息的 ts 为准，不用进程当前时间。
+  const { signals, candidates: rawCandidates } = classify(text, cfg, { attrs: false, fragmentsMax: 0, now: ts });
+  // 3.1.2 R1：规则收敛。只留即时硬事实与「记住…」/待办，其余交给情境抽取，
+  // 避免 2.1 的规则抽取和 entry 抽取各写一份。converge=false 时行为与之前逐字节一致。
+  const converged = [];
+  let candidates = rawCandidates;
+  if (cfg.converge) {
+    const kept = [];
+    for (const c of rawCandidates) {
+      const keep = CONVERGE_KEEP_PATTERNS.has(String(c.patternKey || c.pattern || '')) || c.task === true || c.explicitRemember === true;
+      if (keep) kept.push(c);
+      else converged.push({ sig: c.sig, pattern: c.patternKey || c.pattern, value: String(c.value || '').slice(0, 30) });
+    }
+    candidates = kept;
+  }
   if (!candidates.length) {
     if (mode === 'shadow') lt.bumpShadowStats({ messages: 1, signals: signals.hard ? 1 : 0 }, ts, dir);
-    logLine(dir, { at: ts, mode, key, cand: 0, added: 0, mentioned: 0, text });
+    logLine(dir, { at: ts, mode, key, cand: 0, added: 0, mentioned: 0, text, ...(converged.length ? { converged: converged.map((c) => c.pattern), convergeDropped: converged.length } : {}) });
     return { mode, added: [], mentioned: [], signals };
   }
 
@@ -329,6 +368,14 @@ export function recordInbound({ key = '', text = '', ts = Date.now(), scoring, d
       }
     }
     if (prior) {
+      // F10（2.3.5）：同一条消息（同 itemId）重放必须完全幂等——既不记 mention，也不加 hits。
+      // 首次创建事实的事件里 itemId 只落在 source.id 上（没播种 mentionSources），
+      // 所以两处都算：来源 id 命中即视为已提及过这条消息。
+      const priorSourceIds = new Set(
+        (Array.isArray(prior.mentionSources) ? prior.mentionSources : []).map(String)
+      );
+      if (prior.source && prior.source.id != null && prior.source.id !== '') priorSourceIds.add(String(prior.source.id));
+      if ((itemId && priorSourceIds.has(String(itemId))) || ts < (prior.lastMentionAt || 0)) continue;
       const gain = mentionGain(prior, ts, cfg);
       const next = applyMention(prior, ts, { cfg });
       const row = {
@@ -338,6 +385,7 @@ export function recordInbound({ key = '', text = '', ts = Date.now(), scoring, d
         key,
         hits: next.hits,
         sameDayHits: next.sameDayHits,
+        supportDays: next.supportDays,
         s: next.s,
         I: next.I,
         gain: round2(gain),
@@ -437,6 +485,7 @@ export function recordInbound({ key = '', text = '', ts = Date.now(), scoring, d
     ...(marked.length ? { marked: marked.map((m) => m.reason) } : {}),
     ...(markedShadow.length ? { markedShadow: markedShadow.length } : {}),
     ids: [...added.map((r) => r.id), ...mentioned.map((r) => r.id)],
+    ...(converged.length ? { converged: converged.map((c) => c.pattern), convergeDropped: converged.length } : {}),
     text
   });
 
@@ -457,6 +506,9 @@ function logLine(dir, row) {
       mentioned: row.mentioned || 0,
       ...(Array.isArray(row.blocked) && row.blocked.length ? { blocked: row.blocked } : {}),
       ...(Array.isArray(row.marked) && row.marked.length ? { marked: row.marked } : {}),
+      ...(Array.isArray(row.converged) && row.converged.length
+        ? { converged: row.converged, convergeDropped: row.convergeDropped || row.converged.length }
+        : {}),
       ids: row.ids || [],
       text: String(row.text || '').replace(/\s+/g, ' ').slice(0, 80)
     };
@@ -482,12 +534,13 @@ export function settle({ now = Date.now(), scoring, dir = '' } = {}) {
   const events = [];
 
   for (const f of facts) {
+    if (f.expired) continue;
     const score = scoreOf(f, now, cfg);
     const next = tierAfter(f, now, cfg);
     byTier[next] = (byTier[next] || 0) + 1;
     if (next === f.tier) continue;
     if (next === 'expired') {
-      const reason = f.task && Number(f.dueAt) ? 'task-overdue' : 'temp-ttl';
+      const reason = expireReasonOf(f, now, cfg);
       transitions.push({ id: f.id, sig: f.sig, from: f.tier, to: 'expired', score, reason });
       events.push({ ev: 'expire', id: f.id, at: now, reason, score });
       continue;
@@ -720,14 +773,23 @@ export function search({
   // 3.1 B：问法路由（route.mjs）——把问法翻成槽位/主题/主体，词法仍走 tokensOf。
   // match='smart' 用于真实整句问法；'substring' 保留给 CLI 关键词查询；
   // 'tokens' 与 smart 同义（旧调用兼容）。
-  const route = routeQuery(q);
+  const route = routeQuery(q, { now });
   const wantSmart = match === 'smart' || match === 'tokens';
   const hitTokens = wantSmart ? tokensOf(q) : null;
   const tokenHit = hitTokens && hitTokens.length ? hitTokens : null;
+  // 3.1.1 M1：问「待办/要做/要交」这类话时，按 task + dueAt 取，不靠词法。
+  const taskMode = Boolean(wantSmart && route.task && route.task.on);
+  // 用户明确问「以前/作废」时才把过期事实翻出来；默认检索不再让它们占据名额。
+  const wantsPast = /(以前|之前|过去|曾经|上次|原来|旧事|作废|取消|过期|历史)/.test(q);
+  // 3.1.1 M2：普通问法里的填充词不算命中——「最近」「什么」「要做」这些词
+  // 会把「最近 7 天滚动窗口」之类无关长文带进来。
+  const STOP = new Set(['最近', '现在', '目前', '什么', '哪些', '哪个', '哪里', '哪儿', '有没有', '是不是', '我', '你', '他', '她', '的', '了', '要', '做', '事', '有', '在', '时候', '一下', '这个', '那个', '怎么', '如何', '多少', '几', '请', '帮', '告诉', '知道', '记得', '还', '会', '能']);
+  const meaningful = tokenHit ? tokenHit.filter((t) => !STOP.has(String(t))) : null;
+  const lexTokens = meaningful && meaningful.length ? meaningful : tokenHit;
   const hitOf = (f) => {
     if (!q) return false;
-    if (tokenHit) {
-      for (const tk of tokenHit) {
+    if (lexTokens) {
+      for (const tk of lexTokens) {
         if ([f.text, f.value, f.label, f.sig, f.pattern].some((x) => typeof x === 'string' && x.includes(tk))) return true;
       }
       return false;
@@ -751,15 +813,32 @@ export function search({
     // v11：chat 类（寒暄/临时状态）永不进检索，只留在库里等过期
     if (String(f.class || '') === 'chat') continue;
     const rs = routeScore(f, route);
+    // 3.1.1 M1：任务模式只认「有日期的待办」——窗口内，或窗口前 30 天内过期未处理的。
+    let rank;
+    if (taskMode) {
+      const dueAt = Number(f.dueAt) || 0;
+      if (!f.task || !dueAt) continue;
+      const inWindow = dueAt >= route.task.from && dueAt <= route.task.to;
+      const overdue = dueAt < route.task.from && dueAt >= route.task.from - 30 * 86400000;
+      if (!inWindow && !overdue) continue;
+      // 按到期日升序（越早越靠前；排序是降序，所以取负）。
+      rank = -dueAt + (f.expired ? -1 : 0);
+      scored.push({ f, rank, hit: true });
+      continue;
+    }
+    // 过期事实默认不参与排序（旧课表、作废的安排不再挤占前几名）；
+    // 只有明确问过去/作废，或调用方要历史版本时才放行。
+    if (f.expired && !includeHistory && !wantsPast) continue;
     const hit = hitOf(f) || rs.slotHit || rs.subjectHit || rs.dayHit || (wantSmart && rs.topicHit);
     if (q && !hit) continue;
     const bad = (Number(f.badHits) || 0) >= 2 ? 500 : 0;
-    // 3.1 排序权重：槽位 8000 > 科目 7000 > 主题 6000 > 课表日命中 4000 > 词法 ≤1200 > 主体 900 > 过期 −3000。
+    // 3.1 排序权重：槽位 8000 > 科目 7000 > 课表（周几/课程问法）≥6000 > 主题 6000 > 词法 ≤1200 > 主体 900 > 过期 −3000。
+    // 课表是强结构问题：问「周五的课」时课程条目必须压过同主题的泛泛笔记。
     const routeBoost = (rs.slotHit ? 8000 : 0)
       + (rs.subjectHit ? 7000 : 0)
       + (rs.topicHit ? 6000 : 0)
-      + (rs.dayHit ? 4000 : 0)
-      + (rs.scheduleHit ? 1500 : 0)
+      + (rs.dayHit ? 8000 : 0)
+      + (rs.scheduleHit ? 6000 : 0)
       + Math.min(10, rs.lexicalHits) * 120
       + (rs.whoHit && (rs.slotHit || rs.topicHit) ? 900 : 0);
     // 问「她的生日」时，主体不符的同槽位事实不该压过她自己的那条：
@@ -769,16 +848,26 @@ export function search({
     // 生日这类「同一槽位存两个人」的事实，结构化 who 比 about 更准。
     const bdayWho = f.birthday && f.birthday.who ? f.birthday.who : '';
     const bdayMismatch = Boolean(route.who) && rs.slotHit && bdayWho && bdayWho !== route.who;
-    const rank = (TIER_RANK[f.tier] || 0) * 1000 + scoreOf(f, now, cfg) + (hit ? 500 : 0)
-      + routeBoost - (rs.expired ? 3000 : 0) - (whoMismatch ? 4000 : 0) - (bdayMismatch ? 3000 : 0) - bad;
-    scored.push({ f, rank, hit });
+    // 2026-11-11：可选的新排序——档位已进入统一重要度分 W，不再单独 ×1000。
+    // 结构性命中（槽位/科目/主题）仍是硬优先级，层内才按重要度分排序。
+    const ranking = cfg.ranking || {};
+    const imp = importanceScore(f, now, cfg);
+    rank = ranking.applyToSearch
+      ? routeBoost + (hit ? 500 : 0) + imp * (Number(ranking.scoreWeight) || 4)
+        + Math.min(8, Number(f.hits) || 0) * 10
+        - (rs.expired ? 3000 : 0) - (whoMismatch ? 4000 : 0) - (bdayMismatch ? 3000 : 0) - bad
+      : (TIER_RANK[f.tier] || 0) * 1000 + scoreOf(f, now, cfg) + (hit ? 500 : 0)
+        + routeBoost - (rs.expired ? 3000 : 0) - (whoMismatch ? 4000 : 0) - (bdayMismatch ? 3000 : 0) - bad;
+    scored.push({ f, rank, hit, imp, weight: weightOf(f) });
   }
   scored.sort((a, b) => b.rank - a.rank);
 
   // 第二遍：只把要返回的那几条做成完整描述
   const take = Number.isFinite(topK) ? scored.slice(0, topK) : scored;
-  const ranked = take.map(({ f, rank, hit }) => ({
+  const ranked = take.map(({ f, rank, hit, imp, weight }) => ({
     ...describe(f, now, cfg),
+    importance: Number.isFinite(imp) ? imp : importanceScore(f, now, cfg),
+    weight: Number.isFinite(weight) ? weight : weightOf(f),
     feel: (Array.isArray(f.feels) && f.feels.length) ? f.feels[f.feels.length - 1].feel : '',
     id: f.id,
     src: f.src || null,
@@ -788,10 +877,16 @@ export function search({
     saidAt: Number(f.saidAt) || 0,
     expired: Boolean(f.expired),
     birthday: f.birthday || null,
+    task: Boolean(f.task),
+    due: f.due || '',
+    dueAt: Number(f.dueAt) || 0,
+    duePhrase: f.duePhrase || '',
+    kind: f.kind || '',
     slot: f.slot || '',
     status: f.status,
     label: f.label,
     text: f.text,
+    lastRewriteAt: f.lastRewriteAt || 0,
     sig: f.sig,
     about: f.about,
     value: f.value,
@@ -830,6 +925,19 @@ export function search({
       const k = r.topic || r.sig || r.id;
       r.versions = Math.max(Number(r.versions) || 1, seen.get(k) || 1);
     }
+  }
+
+  // 同义改写只留排名最高的一条：存量里「同一件事写过几版」的，不再一次返回好几条。
+  if (!includeHistory) {
+    const kept = [];
+    out = out.filter((r) => {
+      const dup = kept.find(
+        (k) => k.topicId === r.topicId && k.slot === r.slot && similarValue(k.value, r.value, { slot: r.slot })
+      );
+      if (dup) return false;
+      kept.push(r);
+      return true;
+    });
   }
 
   // v10：只在这条路径上补激活值/可信度；关闭时 out 与旧版逐字段一致（多出来的字段都不加）

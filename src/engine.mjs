@@ -2,7 +2,7 @@
 //
 // 宿主（桥接、测试、未来的独立进程）只提供 host 接口：
 //   log(msg)              统一日志
-//   listSessions()        当前有映射的 key 列表（如 ['private:10001']）
+//   listSessions()        当前有映射的 key 列表（如 ['private:<OWNER_QQ>']）
 //   getSessionId(key)     这个 key 当前映射的 DSH 会话 id（没有返回 ''）
 //   retireSession(key)    真正把旧会话退役（桥接专有；引擎不关心怎么退）
 //   isBusy(key)           prompt 正在跑或排队中
@@ -14,7 +14,9 @@
 // v7 变更（相对 2026-10-27 抽取版）：
 //   1) 轮转只认真实 token：max(最近 5 轮 cacheMiss+cacheHit) >= 0.7 × 窗口，
 //      没有年龄兜底；窗口三级取值见 token.mjs；
-//   2) 会话三态 off/log/full（policy.mjs），off 不记不注入不轮转，log 只记日志；
+//   2) 会话三态 off/chat/full（policy.mjs）：off 不记不注入不轮转；chat 只记原话 + 交接注入（7 天摘要
+//      + 最近 1 天原话）+ 轮转，不注入事实卡/检索/待办、不抽取；full 才带事实卡与抽取。
+//      默认按 key 类型：用户私聊 full、他人私聊 chat、群 off；
 //   3) 事实卡 = 长期库投影（card.mjs），写前备份、保留 backupKeep 份；
 //      scoring.mode=write 时日终改用投影，model 时仍走模型摘要；
 //   4) 卡更新后再注入一次（profile.reinjectOnUpdate，默认开）；
@@ -41,17 +43,22 @@ import * as lt from './longterm.mjs';
 import * as due from './due.mjs';
 import * as inject from './inject.mjs';
 import * as rules from './rules.mjs';
+import * as projection from './projection.mjs';
 import * as v10 from './v10.mjs';
 import * as extractModel from './extract-model.mjs';
 import { memorySection } from './config.mjs';
 import * as windowLedger from './window.mjs';
 import * as episodeAi from './episode-ai.mjs';
 import * as episodeMod from './episode.mjs';
+import { expandPlaceholders, pathValue } from './local-paths.mjs';
 import * as entryExtract from './extract-episode.mjs';
 import * as claims from './claims.mjs';
 import * as retrieval from './retrieval.mjs';
 import * as wander from './wander.mjs';
 import * as gapfill from './gapfill.mjs';
+import * as monthly from './monthly.mjs';
+import * as disputes from './disputes.mjs';
+import { createReview, normalizeReview } from './review.mjs';
 
 const DAY_MS = 86400000;
 
@@ -60,8 +67,11 @@ const DEFAULTS = {
   windowDays: 7,
   dailyAt: '23:00',
   maxSessionTokens: 60000,
-  handoverMaxChars: 5000,
+  handoverMaxChars: 5200,
   handover: { recentSlice: { enabled: true, hours: 24, maxChars: 2400, perTurn: 600, fallbackTurns: 6, includeReply: true, replyChars: 160 } },
+  // 第三层补充：月摘要（只留重要信息，≤700 字）；冲突队列上限
+  monthly: { enabled: true, maxChars: 700, days: 30 },
+  conflicts: { maxPending: 50 },
   checkIntervalMs: 600000,
   rotation: { thresholdRatio: 0.7, cooldownMs: 600000, minRotateTokens: 20000, contextWindowTokens: 0 },
   summary: { enabled: true, maxChars: 1800, timeoutMs: 30000, maxInputChars: 30000 },
@@ -111,6 +121,14 @@ function normalizeConfig(raw) {
     windowDays: num(c.windowDays, DEFAULTS.windowDays, 1, 30),
     maxSessionTokens: num(c.maxSessionTokens, DEFAULTS.maxSessionTokens, 1000, 2000000),
     handoverMaxChars: num(c.handoverMaxChars, DEFAULTS.handoverMaxChars, 500, 12000),
+    monthly: {
+      enabled: !(c.monthly && c.monthly.enabled === false),
+      maxChars: num(c.monthly?.maxChars, DEFAULTS.monthly.maxChars, 120, 1200),
+      days: num(c.monthly?.days, DEFAULTS.monthly.days, 7, 90)
+    },
+    conflicts: {
+      maxPending: num(c.conflicts?.maxPending, DEFAULTS.conflicts.maxPending, 1, 200)
+    },
     handover: {
       recentSlice: {
         ...DEFAULTS.handover.recentSlice,
@@ -138,6 +156,9 @@ function normalizeConfig(raw) {
     },
     // 打分：mode 默认 shadow（只采样不写入），改成 write 才动 longterm.jsonl。
     scoring: scoringRun.normalizeScoring(c.scoring),
+    dailyScoring: scoringRun.normalizeScoring(c.dailyScoring ?? c.scoring),
+    review: normalizeReview(c.review),
+    reviewScoring: scoringRun.normalizeScoring(c.reviewScoring ?? c.scoring),
     rules: {
       mode: c.rules?.mode === 'session' ? 'session' : 'always',
       reinjectEveryTurns: num(c.rules?.reinjectEveryTurns, DEFAULTS.rules.reinjectEveryTurns, 1, 500),
@@ -168,6 +189,7 @@ export function createMemoryEngine({
   const afterRotate = typeof host.afterRotate === 'function' ? host.afterRotate : () => {};
   const modelWindowTokens = typeof host.modelWindowTokens === 'function' ? host.modelWindowTokens : () => 0;
 
+  const review = createReview({ canWrite: host.canWriteReview, commit: host.commitReview, callModel: host.reviewModel });
   const rotating = new Set();
   const dailyRunning = { value: false };
   let timers = null;
@@ -180,9 +202,9 @@ export function createMemoryEngine({
   function dataDir() {
     // 优先级：QQ_MEMORY_DIR（测试/演练强制隔离）> config.dir（工作台可改）> store 解析值。
     // 之前只信 store.dataDir()，导致「引擎注入的 dir」被忽略——演练时把事实写进了线上库。
-    const envDir = String(process.env.QQ_MEMORY_DIR || '').trim();
+    const envDir = pathValue(expandPlaceholders(process.env.QQ_MEMORY_DIR));
     if (envDir) return envDir;
-    const cfgDir = String(config().dir || '').trim();
+    const cfgDir = pathValue(expandPlaceholders(config().dir));
     if (cfgDir) return cfgDir;
     try {
       const d = s.dataDir();
@@ -201,13 +223,19 @@ export function createMemoryEngine({
     }
   }
 
-  /** 某个 key 的最终三态。 */
+  /** 某个 key 的最终三态（未显式设置的：用户私聊 full、他人私聊 chat、群 off）。 */
   function policyFor(key, now = Date.now()) {
     const c = config();
+    const ownerKey = host.getOwnerKey?.() || '';
     try {
-      return policy.resolveState(key, { config: c.policy, state: policyState(), now });
+      return policy.resolveState(key, { config: c.policy, state: policyState(), now, ownerKey });
     } catch {
-      return { state: 'full', reason: 'error' };
+      // 出错时按 key 类型给默认态，绝不把群/他人会话推到 full（那是事实卡泄露）。
+      try {
+        return { state: policy.defaultStateFor(String(key || ''), policy.normalizePolicy(c.policy), ownerKey), reason: 'error' };
+      } catch {
+        return { state: 'off', reason: 'error' };
+      }
     }
   }
 
@@ -239,12 +267,25 @@ export function createMemoryEngine({
 
   function withRecentSlice(key, summaryText) {
     const c = config();
-    const max = Number(c.handoverMaxChars) || 5000;
-    const base = String(summaryText || '');
-    const slice = recentSliceFor(key, max - base.length - 64);
-    if (!slice) return { text: base, added: 0 };
-    const out = `${slice}\n\n${base}`;
-    return { text: out.length > max ? out.slice(0, max) : out, added: slice.length };
+    const max = Number(c.handoverMaxChars) || 5200;
+    const summary = String(summaryText || '');
+    const base = summary ? `以下为过去对话的交接。与当前事实卡冲突时以当前事实为准。\n${summary}` : '';
+    // 第四层：月摘要（只留重要信息）。放在最后，超预算时它最先被压。
+    let monthlyText = '';
+    try {
+      monthlyText = monthly.monthlyForInjection(dataDir(), { now: Date.now(), cfg: c.monthly || {} }) || '';
+    } catch (error) {
+      log(`7 天记忆：月摘要读取失败（${error?.message ?? error}）`);
+    }
+    const monthlyBlock = monthlyText ? `\n\n${monthlyText}` : '';
+    const slice = recentSliceFor(key, max - base.length - monthlyBlock.length - 64);
+    const parts = [];
+    if (slice) parts.push(slice);
+    if (base) parts.push(base);
+    if (monthlyBlock) parts.push(monthlyText);
+    let out = parts.join('\n\n');
+    if (out.length > max) out = out.slice(0, max);
+    return { text: out, added: slice.length, monthly: monthlyText.length };
   }
 
   async function generateRotationHandover(key, { startMs } = {}) {
@@ -399,31 +440,7 @@ export function createMemoryEngine({
   // ── 事实卡（投影） ──────────────────────────────────────────────────────
   function buildProjectedCard(now = Date.now()) {
     const c = config();
-    if (c.profile?.enabled === false) return null;
-    let facts = [];
-    try {
-      facts = openIndex(dataDir()).facts();
-    } catch {
-      facts = [];
-    }
-    if (!facts.length) return null;
-    // 记忆 3.0 P2：有主题表就按主题树投影（一个主题一行、槽位缩进），
-    // 没有主题表（老数据/迁移前）仍走扁平的 card.buildCard。
-    if (c.profile?.tree !== false) {
-      try {
-        const topics = topicsMod.readTopics(dataDir());
-        if (topics.length) {
-          // 卡面预算不超过注入预算（默认 1500），否则注入时还要二次裁剪、容易把子主题拦腰截断
-          const treeCfg = { ...c.profile, maxChars: Math.min(Number(c.profile?.maxChars) || 1500, 1500), timeEnabled: c.time?.enabled !== false };
-          const tree = cardTree.buildTreeCard(facts, treeCfg, topics);
-          if (tree.text) return { ...tree, facts: facts.length, mode: 'tree' };
-        }
-      } catch {
-        /* 主题表坏了不影响出卡：回退扁平投影 */
-      }
-    }
-    const built = card.buildCard(facts, c.profile);
-    return { ...built, facts: facts.length, mode: 'flat' };
+    return projection.buildProjectedCard(dataDir(), c.profile || {}, c.time || {}, now);
   }
 
   function shouldUseProjection(scoringMode) {
@@ -437,6 +454,63 @@ export function createMemoryEngine({
     try {
       return openIndex(dataDir()).facts().length > 0;
     } catch {
+      return false;
+    }
+  }
+
+  // S1（2.3.3）：作废/导入后立即重建投影卡，不再等下一次日终。
+  // 只重建卡文件；注入标记交给下一次 composePrompt 按 profileVersion 判断。
+  function refreshProjection(now = Date.now()) {
+    const c = config();
+    if (c.profile?.enabled === false) return { ok: false, reason: 'profile-disabled' };
+    if (!shouldUseProjection(c.scoring.mode)) return { ok: false, reason: 'not-projection' };
+    const built = buildProjectedCard(now);
+    const text = built?.text || '';
+    const prev = typeof s.readProfile === 'function' ? s.readProfile() : '';
+    let written;
+    if (!text) {
+      // 没有有效事实（如整批撤销）：清空卡面，避免旧卡继续注入失效证据。
+      const file = path2.join(dataDir(), 'profile.md');
+      try {
+        if (fs.existsSync(file)) fs.copyFileSync(file, `${file}.bak-empty-${Date.now()}`);
+        fs.mkdirSync(path2.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '', 'utf8');
+      } catch {
+        /* 清卡失败不阻塞 */
+      }
+      written = { chars: 0 };
+    } else {
+      written = card.writeCard(dataDir(), text, c.profile);
+    }
+    const changed = prev.trim() !== text.trim();
+    if (changed) {
+      if (typeof s.markProfileChanged === 'function') s.markProfileChanged(text);
+      else s.writeProfile(text);
+      log(text ? `长期记忆：事实卡已即时重建（${written.chars} 字，${built.facts} 条事实）` : '长期记忆：事实卡已清空（无有效事实）');
+    }
+    return { ok: true, chars: written.chars, facts: built?.facts || 0, changed };
+  }
+
+  // 跨进程兜底：面板进程写了作废账本、scoring 写了 supersede 纠正之后，DSH 进程下一次注入前重建卡。
+  // 2.3.5：判据从「sidecar mtime 严格大于卡 mtime」改为「卡内容是否等于当前投影」——
+  // 同一毫秒内的写入、文件系统时间粒度、以及只追加 longterm 事件（不改 sidecar）都会漏刷；
+  // 内容比较对这两类来源都成立，也不依赖任何时钟。
+  function refreshProjectionIfStale() {
+    const c = config();
+    if (c.profile?.enabled === false) return false;
+    if (!shouldUseProjection(c.scoring.mode)) return false;
+    try {
+      const built = buildProjectedCard(Date.now());
+      const text = built?.text || '';
+      const prev = typeof s.readProfile === 'function' ? (s.readProfile() || '') : '';
+      // F01（2.3.5 回归修正）：还没有 profile.md 时，新事实仍走日终建卡，不在 compose 里提前建卡；
+      // 只有「卡文件已存在且投影已变」才即时重建（S1/F05/F07 的对象都是已存在的旧卡）。
+      if (!fs.existsSync(path2.join(dataDir(), 'profile.md'))) return false;
+      if (String(prev).trim() === String(text).trim()) return false;
+      refreshProjection();
+      return true;
+    } catch {
+      /* 没有作废账本/投影不可用时不阻塞注入 */
       return false;
     }
   }
@@ -456,16 +530,11 @@ export function createMemoryEngine({
       .map((f) => `· ${f.due || ''} ${String(f.value || f.text || '').slice(0, 40)}${f.notifiedAt ? '（已提醒）' : ''}`);
   }
 
-  function retrievalLines(query, cardText = '', sessionId = '', key = '') {
+  function retrievalLines(query, cardText = '', sessionId = '', key = '', tracked = []) {
     const q = String(query || '').trim();
+    // 3.1.2 R3：语气摘要已退役，不再读 profile-tone.md（旧文件与函数保留，便于回滚）
     const cfg10 = v10.loadV10(dataDir());
-    // P2 阶段 D：语气摘要作为一行系统提示（开关关闭/文件为空时为空串）
-    let summaryLine = '';
-    try {
-      summaryLine = v10.toneSummaryLine(dataDir(), cfg10);
-    } catch {
-      summaryLine = '';
-    }
+    const summaryLine = '';
     if (!q) return summaryLine ? [summaryLine] : [];
     let rows = [];
     try {
@@ -480,22 +549,24 @@ export function createMemoryEngine({
       rows = [];
     }
     const seen = String(cardText || '');
+    const inCurrentCard = (fact) => {
+      const value = String((fact.lastRewriteAt && fact.text) || fact.value || '').trim();
+      return value && seen.includes(value);
+    };
     const picked = rows
-      .filter((r) => r && r.value && (!seen.includes(String(r.value).slice(0, 12)) || r.feel))
+      .filter((r) => r && r.value && (!inCurrentCard(r) || r.feel))
       .filter((r) => retrieval.isSalient(r, dataDir())) // 注入闸门（显著性下限，语义同旧 v10 路径）
       .slice(0, 4);
-    // v10：只把这批真正进注入的条目录进 retrieved（CLI/MCP/影子对比不会走到这里）
-    try {
-      if (picked.length) scoringRun.markRetrieved(picked, { dir: dataDir(), by: 'inject' });
-    } catch {
-      /* 记账失败不影响注入 */
-    }
     const feelOn = config().feel === undefined ? true : config().feel.enabled !== false;
     const lines = [];
     let felt = 0;
     for (const r of picked) {
-      const inCard = seen.includes(String(r.value).slice(0, 12));
-      if (!inCard) lines.push(retrieval.retrievalLine(r, dataDir()));
+      const inCard = inCurrentCard(r);
+      if (!inCard) {
+        const line = retrieval.retrievalLine(r, dataDir());
+        lines.push(line);
+        tracked.push({ id: r.id, line: line.trim() });
+      }
       if (feelOn && r.feel && felt < 2) {
         lines.push(`  └ ${inCard ? '' : ''}我当时：${String(r.feel).slice(0, 40)}`);
         felt += 1;
@@ -567,7 +638,7 @@ export function createMemoryEngine({
   // ── 注入拼装：事实卡（按会话一次 / 更新后再注入）+ 交接摘要（按 consumedAt 一次） ─
   // 兼容两种调用：composePrompt(key, promptText) 与 composePrompt(key, sessionId, promptText)。
   // 两参数时 sessionId 从 store 里按 key 取；取不到就当作「没有会话」（只拼交接摘要）。
-  function composePrompt(key, a, b) {
+  function composePrompt(key, a, b, qqContext) {
     let sessionId = a;
     let promptText = b;
     if (b === undefined) {
@@ -581,21 +652,31 @@ export function createMemoryEngine({
     }
     const c = config();
     const pol = policyFor(key);
-    if (!policy.capabilities(pol.state).inject) {
+    const caps = policy.capabilities(pol.state);
+    if (!caps.inject) {
       return { text: promptText, profile: false, handover: null, state: pol.state, blocks: [] };
     }
+    // chat 只带交接摘要：事实卡/检索/待办都是用户长期事实，不能进别人的会话。
+    const factsOn = caps.facts;
+    if (factsOn) refreshProjectionIfStale();
     const parts = [];
     // 3.0 窗口账本：把「这一轮她看到的记忆段」按来源记下来，正文内容寻址存块。
     // 只做账，不改变注入文本——blocks 与 text 必须能拼回原文（对账用）。
     const blocks = [];
     let profile = false;
+    let profileVersion = '';
     let reinjected = false;
     // v8 批 3：开了预算就走四段装配（规则/卡/待办/相关记忆），否则沿用旧拼法
-    const inj = c.inject?.enabled ? c.inject : null;
+    const inj = factsOn && c.inject?.enabled ? c.inject : null;
     let cardForBudget = '';
-    if (c.profile?.enabled !== false && sessionId) {
+    let currentCard = '';
+    const refresh = qqContext?.mode === 'refresh';
+    const lean = qqContext?.mode === 'lean';
+    if (factsOn && c.profile?.enabled !== false && sessionId) {
       const cardText = s.renderProfileCard();
-      if (cardText && !s.profileInjectedFor(sessionId)) {
+      currentCard = cardText;
+      profileVersion = cardText && windowLedger.sha1(cardText);
+      if (cardText && (refresh || !s.profileInjectedFor(sessionId, profileVersion))) {
         if (inj) {
           cardForBudget = cardText; // 文本由 inject.assemble 的 card 段带出，blocks 也在那里记一次
         } else {
@@ -604,7 +685,7 @@ export function createMemoryEngine({
         }
         profile = true;
         log(`长期记忆：向会话 ${sessionId} 注入事实卡（${cardText.length} 字）`);
-      } else if (cardText && c.profile?.reinjectOnUpdate !== false) {
+      } else if (!lean && cardText && c.profile?.reinjectOnUpdate !== false) {
         // 卡更新后再注入一次：会话够老 + 距上次再注入够久 + 卡比上次注入新。
         const st = s.getSessionInfo(key) || {};
         const ageMs = Date.now() - (Number(st.startedAt) || 0);
@@ -615,8 +696,11 @@ export function createMemoryEngine({
         const ageOk = ageMs >= Number(c.profile.reinjectAfterAgeMs || 0);
         const fresh = cardAt > Math.max(injectedAt, lastReinject);
         if (gapOk && ageOk && fresh) {
-          parts.push(`${cardText}\n（这张卡有更新，再给你看一眼。）`);
-          blocks.push({ k: 'card-resend', text: cardText });
+          if (inj) cardForBudget = cardText;
+          else {
+            parts.push(cardText);
+            blocks.push({ k: 'card-resend', text: cardText });
+          }
           reinjected = true;
           log(`长期记忆：会话 ${sessionId} 已注入过旧卡，本次再注入一次（会话龄 ${Math.round(ageMs / 3600000)}h）`);
         }
@@ -631,6 +715,9 @@ export function createMemoryEngine({
       }
     }
     let injected = null;
+    const tracked = [];
+    let qqSections;
+    let qqRulesHash;
     if (inj) {
       // 四段装配：规则（手写）> 卡 > 待办 > 相关记忆，总预算 2500 字。
       // 规则/待办/检索**每轮都装**（长会话里不能只在首轮出现一次就没下文）；
@@ -652,28 +739,49 @@ export function createMemoryEngine({
       } catch {
         pressure = 0;
       }
+      const ruleMode = lean ? 'session' : rcfg.mode;
       const dec = rules.decideRules({
-        mode: rcfg.mode,
+        mode: ruleMode,
         sameSession,
         sameHash: sameSession && rec.hash === rh,
         turns,
-        pressure,
+        pressure: lean ? 0 : pressure,
         everyTurns: rcfg.reinjectEveryTurns,
         pressureAt: rcfg.pressureAt
       });
       const rulesSec = rules.rulesSection(dd, inj.budget.rules);
-      if (rcfg.mode === 'session') log(`规则注入：${dec.inject ? '带全文' : '占位'}（${dec.reason}，第 ${turns} 轮，压力 ${(pressure * 100).toFixed(0)}% · 阈值 ${threshold}）`);
-      if (dec.inject && sessionId && rulesSec.text) s.markRulesInjected(sessionId, rh);
+      const includeRules = refresh || dec.inject;
+      if (ruleMode === 'session') log(`规则注入：${includeRules ? '带全文' : '沿用'}（${refresh ? 'qq-refresh' : dec.reason}，第 ${turns} 轮，压力 ${(pressure * 100).toFixed(0)}% · 阈值 ${threshold}）`);
+      if (includeRules && sessionId && rulesSec.text) {
+        if (qqContext) qqRulesHash = rh;
+        else s.markRulesInjected(sessionId, rh);
+      }
+      const tasks = taskLines();
+      const recalled = retrievalLines(qqContext?.query ?? promptText, lean ? currentCard : cardForBudget, sessionId, key, tracked);
+      const taskDigest = windowLedger.sha1(tasks.join('\n'));
+      const recallDigest = windowLedger.sha1([...recalled].sort().join('\n'));
+      const omitTasks = lean && qqContext.previous?.tasks === taskDigest;
+      const omitRecall = lean && qqContext.previous?.retrieval === recallDigest;
       injected = inject.assemble(
         {
-          rulesText: dec.inject ? rulesSec.text : rules.RULES_PLACEHOLDER,
+          rulesText: includeRules ? rulesSec.text : (lean ? '' : rules.RULES_PLACEHOLDER),
           cardText: cardForBudget,
-          taskLines: taskLines(),
-          retrievalLines: retrievalLines(promptText, cardForBudget, sessionId, key)
+          taskLines: omitTasks ? [] : tasks,
+          retrievalLines: omitRecall ? [] : recalled
         },
         inj.budget
       );
+      if (qqContext) {
+        qqSections = {
+          tasks: omitTasks || tasks.length === 0 || injected.used.tasks ? taskDigest : undefined,
+          retrieval: omitRecall || recalled.length === 0 || injected.used.retrieval ? recallDigest : undefined
+        };
+      }
       if (injected.text) parts.unshift(injected.text);
+      if (cardForBudget && !injected.sections.some(section => section.name === 'card' && section.text)) {
+        profile = false;
+        reinjected = false;
+      }
       for (const sec of injected.sections || []) {
         const body = String(sec?.text || '').trim();
         if (body) blocks.push({ k: String(sec?.name || 'section'), text: body });
@@ -682,28 +790,60 @@ export function createMemoryEngine({
         `注入预算：${injected.total} 字 / 约 ${injected.tokens} tokens（规则 ${injected.used.rules} · 卡 ${injected.used.card} · 待办 ${injected.used.tasks} · 检索 ${injected.used.retrieval}${injected.overflow > 0 ? ` · 超预算 ${injected.overflow} 字` : ''}）`
       );
     }
+    const sentLines = new Set((injected?.sections.find((section) => section.name === 'retrieval')?.text || '').split('\n'));
+    const recallIds = inj ? tracked.filter(({ line }) => sentLines.delete(line)).map(({ id }) => id) : null;
+    // 本轮真正进了上下文的检索事实 id：供「自述提及」判断「她是不是照搬刚注入的内容」。
+    if (sessionId && recallIds && recallIds.length) s.markInjectedFactIds?.(sessionId, recallIds);
     return {
+      reviewRecall: recallIds,
       text: parts.length ? `${parts.join('\n\n')}\n\n【当前对话】\n${promptText}` : promptText,
       profile,
+      profileVersion,
       reinjected,
       handover: parts.length ? s.peekHandover(key) : null,
       state: pol.state,
       injected,
-      blocks
+      blocks,
+      qqSections,
+      qqRulesHash
     };
   }
 
   // accepted 之后调用：标记已消费，保证只注入一次。
   function commitInjections(key, sessionId, composed) {
+    if (composed?.qqRulesHash) s.markRulesInjected(sessionId, composed.qqRulesHash);
     if (composed?.handover?.text) s.clearHandover(key);
-    if (composed?.profile) s.markProfileInjected(sessionId);
+    if (composed?.profile) s.markProfileInjected(sessionId, composed.profileVersion);
     if (composed?.reinjected) s.markProfileReinjected?.(sessionId);
+  }
+
+  function reviewIntake(key, input = {}) {
+    const c = config();
+    if (!c.enabled || !key || key !== host.getOwnerKey?.() || host.canWriteReview?.() === false) return;
+    const rights = policy.capabilities(policyFor(key).state);
+    const dir = dataDir();
+    if (!dir) return;
+    if (input.kind === 'accepted' && rights.facts && Array.isArray(input.rows)) {
+      const ids = new Set(input.rows.slice(0, 4));
+      const facts = openIndex(dir).facts().filter((fact) => ids.has(fact.id));
+      scoringRun.markRetrieved(facts.map((fact) => ({ ...fact })), { dir, by: 'inject' });
+      review.recordAccepted({ dir, turnId: input.turnId, rows: [...ids], options: c.review });
+    } else if (input.kind === 'mention' && rights.record) {
+      return review.queueMention({
+        dir, key, now: Number(input.at) || Date.now(), text: input.text, itemId: input.itemId,
+        skipped: new Set(Array.isArray(input.skipped) ? input.skipped.slice(0, 20) : []),
+        options: c.review, scoring: c.reviewScoring,
+        authorize: () => config().review.mode === c.review.mode && config().review.semantic && key === host.getOwnerKey?.()
+      });
+    }
   }
 
   // ── 入站打分：影子只采样，write 才写 longterm.jsonl ────────────────────────
   function onInbound(key, text, { ts = Date.now(), itemId = 0 } = {}) {
     const c = config();
     if (!c.enabled) return { mode: 'off', skipped: 'disabled', added: [], mentioned: [] };
+    const ownerKey = host.getOwnerKey?.() || '';
+    if (!ownerKey || key !== ownerKey) return { mode: 'off', skipped: 'owner-channel-required', added: [], mentioned: [] };
     const pol = policyFor(key, ts);
     if (!policy.capabilities(pol.state).record) {
       return { mode: 'off', skipped: `policy-${pol.state}`, added: [], mentioned: [], policy: pol };
@@ -726,6 +866,8 @@ export function createMemoryEngine({
   async function runDailyMaintenance(now = Date.now(), { force = false } = {}) {
     const c = config();
     if (!c.enabled) return { ok: false, error: '7 天记忆未启用' };
+    const ownerKey = host.getOwnerKey?.() || '';
+    if (!ownerKey) return { ok: false, skipped: true, reason: '请先配置 QQ 管理员会话' };
     if (!force && !s.dailyDue(now)) return { ok: false, skipped: true, reason: '今天还没到日终维护时间' };
     if (dailyRunning.value) return { ok: false, skipped: true, reason: '上一次日终维护还在跑' };
     dailyRunning.value = true;
@@ -737,7 +879,7 @@ export function createMemoryEngine({
 
       let scoring = null;
       try {
-        scoring = scoringRun.settle({ now, scoring: c.scoring, dir: dataDir() });
+        scoring = scoringRun.settle({ now, scoring: c.dailyScoring, dir: dataDir() });
         if (scoring.mode === 'shadow') {
           log(`记忆影子·日终：${scoring.active} 条事实，将迁移 ${scoring.transitionCount} 条（预览见 state/scoring-dryrun.json）`);
         } else if (scoring.mode === 'write') {
@@ -749,7 +891,7 @@ export function createMemoryEngine({
 
       // 里程碑补扫：机器人自己说的「第一次…」不进 onInbound（那是用户消息专用），日终从原文补
       try {
-        if (c.scoring?.mode === 'write') {
+        if (c.dailyScoring?.mode === 'write') {
           const day = new Date(now).toLocaleDateString('sv-SE');
           const ms = scoringRun.scanAssistantFacts({ dir: dataDir(), day, now, includeSelf: true });
           if (ms.added > 0) log(`记忆自述：${day} 扫到 ${ms.scanned} 条，新增 ${ms.added} 条（首次 / 自述）`);
@@ -764,13 +906,13 @@ export function createMemoryEngine({
       let extract = null;
       try {
         if (c.extract?.enabled === true) {
-          const ownerKey = typeof host.getOwnerKey === 'function' ? host.getOwnerKey() : '';
           extract = await extractModel.runModelExtract({
             now,
             dir: dataDir(),
-            cfg: c.extract,
+            cfg: { ...c.extract, checkpoint: true },
             scoring: c.scoring,
             ownerKey,
+            callModel: host.extractionModel,
             log
           });
           if (extract?.skipped) {
@@ -787,6 +929,25 @@ export function createMemoryEngine({
         }
       } catch (error) {
         log(`记忆抽取失败（不影响日终）：${error?.message ?? error}`);
+      }
+
+      // R2（2.1 退役第二步）：模型抽取通过项不再进候选池，直接走 entry 写库路径——
+      // 与情境抽取共用「主题+槽位 / 单值 supersede / 她自己写的优先」同一套规则。
+      let merge = null;
+      try {
+        if (c.extract?.mergeIntoEntry === true && (extract?.candidatesPassed?.length || extract?.pendingCandidates?.length)) {
+          const commit = c.extract.mode === 'write' ? (host.commitReview || ((fn) => fn())) : ((fn) => fn());
+          merge = commit(() => entryExtract.mergeCandidates(dataDir(), extract.candidatesPassed, { write: c.extract.mode === 'write', log, day: bounds.today, key: ownerKey, pending: extract.pendingCandidates }));
+          if (!merge?.kept) throw new Error('候选合流未取得写入租约');
+          log(
+            `候选合流（${c.extract.mode}）：${merge.candidates} 条 → 新增 ${merge.written}，更新 ${merge.updated}，重复跳过 ${merge.skippedDup}，她自己写过跳过 ${merge.skippedSelf}${merge.conflicts ? `，冲突待裁决 ${merge.conflicts}` : ''}`
+          );
+        }
+        if (!extract?.byReason?.pool) {
+          extractModel.checkpointModelExtract(dataDir(), ownerKey, c.extract.mode, extract?.processed);
+        }
+      } catch (error) {
+        log(`候选合流失败（不影响日终）：${error?.message ?? error}`);
       }
 
       // P0b（D1）：先把聊天记录里掉出窗口的用户消息补回账本（只补原话 + 她发出去的话），
@@ -850,15 +1011,30 @@ export function createMemoryEngine({
         if (c.entryExtract?.enabled === true) {
           // 覆盖今天与昨天：今天的段可能还没结束（夜里再补尾巴），昨天是完整日。
           // 同为单值槽位走 supersede、多值按 sig 去重，重复抽不会重复写。
-          const yday = episodeMod.dayOf(new Date(now - 86400000).toISOString());
+          const ownerSession = getSessionId(ownerKey);
+          const dir = dataDir();
+          const previewFile = path2.join(dir, 'state', 'entry-extract-preview.json');
+          const cursorFile = path2.join(dir, 'state', 'entry-extract-cursor.json');
+          const write = c.entryExtract.mode === 'write';
+          const mode = write ? 'write' : 'shadow';
+          const cursor = lt.readJson(cursorFile, {});
+          const completed = new Set(cursor[mode] || []);
+          const firstDay = episodeMod.dayOf(new Date(now - 7 * DAY_MS).toISOString());
+          const keyOf = (episode) => JSON.stringify([episode.id, episode.turnTo]);
           const dayEpisodes = episodeMod
-            .readEpisodes(dataDir())
-            .filter((e) => e.day === bounds.today || (yday && e.day === yday))
-            .slice(-Math.max(1, Number(c.entryExtract.maxPerDay) || 12));
+            .readEpisodes(dir)
+            .filter((e) => e.key ? e.key === ownerKey : Boolean(ownerSession && e.sessionId === ownerSession))
+            .filter((e) => e.day >= firstDay && e.day <= bounds.today && !completed.has(keyOf(e)))
+            .sort((a, b) => a.day.localeCompare(b.day) || Number(a.turnFrom) - Number(b.turnFrom))
+            .slice(0, Math.max(1, Number(c.entryExtract.maxPerDay) || 12));
           if (dayEpisodes.length) {
-            entryExtractResult = await entryExtract.extractIntoStore(dataDir(), dayEpisodes, { write: true, log });
+            entryExtractResult = await entryExtract.extractIntoStore(dir, dayEpisodes, { write, log, key: ownerKey, request: host.extractionModel, commit: write ? host.commitReview : undefined });
+            const done = new Set(entryExtractResult.results.filter((row) => row.ok).map((row) => row.episode));
+            for (const episode of dayEpisodes) if (done.has(episode.id)) completed.add(keyOf(episode));
+            lt.writeJson(previewFile, { at: now, mode, ...entryExtractResult });
+            lt.writeJson(cursorFile, { ...cursor, [mode]: [...completed].slice(-512) });
             log(
-              `情境抽取：${dayEpisodes.length} 段 → 新增 ${entryExtractResult.written} 条，更新 ${entryExtractResult.updated} 条，重复跳过 ${entryExtractResult.skippedDup} 条`
+              `情境抽取（${mode}）：${dayEpisodes.length} 段 → 新增 ${entryExtractResult.written} 条，更新 ${entryExtractResult.updated} 条，重复跳过 ${entryExtractResult.skippedDup} 条`
             );
           }
         }
@@ -877,10 +1053,23 @@ export function createMemoryEngine({
         log(`纠正候选失败（不影响日终）：${error?.message ?? error}`);
       }
 
+      try {
+        await review.nightly({
+          dir: dataDir(), key: ownerKey, sessionId: getSessionId(ownerKey), now, dailyAt: c.dailyAt,
+          options: c.review, scoring: c.reviewScoring,
+          authorize: () => {
+            const current = config().review;
+            return current.mode === c.review.mode && current.strategy === c.review.strategy && ownerKey === host.getOwnerKey?.();
+          }
+        });
+      } catch {
+        log('夜间复习跳过，日终继续');
+      }
+
       // 事实卡：write/投影模式 → 从长期库投影并备份；否则仍走模型摘要。
       let profile = { chars: 0, mode: 'skip', error: '' };
       if (c.profile?.enabled !== false) {
-        if (shouldUseProjection(scoring?.mode || c.scoring.mode)) {
+        if (shouldUseProjection(c.scoring.mode)) {
           const built = buildProjectedCard(now);
           if (built?.text) {
             const prev = typeof s.readProfile === 'function' ? s.readProfile() : '';
@@ -924,26 +1113,33 @@ export function createMemoryEngine({
         }
       }
 
-      // P2 阶段 D：人格语气摘要（profile-tone.md）。默认关；没有强情绪事件就保留旧文件。
-      let toneSummary = null;
+      // 月摘要：轮转第四层，日终重建（只留重要信息，≤700 字）。失败不影响日终。
+      let monthlyDigest = null;
       try {
-        const cfg10 = v10.loadV10(dataDir());
-        if (cfg10.enabled === true && cfg10.toneSummary === true) {
-          const rows = lt.readEvents(dataDir()).rows || [];
-          const facts = materialize(rows, lt.readInvalidated(dataDir()));
-          const text = v10.buildToneSummary(facts, { cfg: cfg10, now });
-          if (text) {
-            const res = v10.writeToneSummary(dataDir(), text, { now });
-            toneSummary = { chars: res.chars, written: res.written, backup: res.backup };
-            log(`长期记忆：语气摘要已更新（${res.chars} 字${res.backup ? '，已备份旧文件' : ''}）`);
+        if (c.monthly?.enabled !== false) {
+          monthlyDigest = monthly.buildMonthlyDigest(dataDir(), { now, cfg: c.monthly || {} });
+          if (monthlyDigest?.chars) {
+            log(`月摘要：${monthlyDigest.chars} 字（${monthlyDigest.facts} 条，近 ${c.monthly?.days || 30} 天）`);
           } else {
-            toneSummary = { chars: 0, skipped: true };
-            log('长期记忆：语气摘要跳过（最近没有强情绪事件）');
+            log('月摘要：没有可用的重要事实，跳过');
           }
         }
       } catch (error) {
-        log(`长期记忆：语气摘要失败（${error?.message ?? error}）`);
+        log(`月摘要构建失败（不影响日终）：${error?.message ?? error}`);
       }
+
+      // 冲突：她写过、抽取器给出不同值 → pending，等人工裁决。这里只汇总并记日志。
+      let conflicts = null;
+      try {
+        const pending = disputes.pendingCount(dataDir());
+        conflicts = { pending, max: Number(c.conflicts?.maxPending) || 50 };
+        if (pending > 0) log(`记忆冲突：${pending} 条待裁决（面板「记忆速览」可处理）`);
+      } catch (error) {
+        log(`记忆冲突统计失败（不影响日终）：${error?.message ?? error}`);
+      }
+
+      // 3.1.2 R3：人格语气摘要退役（profile-tone.md 不再生成；旧文件保留，便于回滚）
+      const toneSummary = null;
 
       // 窗口对账：她那一侧看到的窗口 vs 聊天记录。只告警、不改数据。
       // 对账失败不阻塞日终，也不动 window/ 任何文件。
@@ -960,7 +1156,7 @@ export function createMemoryEngine({
           let raws = [];
           let rawMsgs = [];
           try {
-            rawMsgs = store.recentMessages(key, 800)
+            rawMsgs = store.recentMessages(key, 800, dataDir())
               .filter((m) => m && m.role === 'user' && String(m.text || '').trim() && (Number(m.time) || Date.parse(m.ts) || 0) >= startOfDay.getTime())
               .map((m) => ({ text: String(m.text), msgId: String(m.messageId || ''), at: Number(m.time) || Date.parse(m.ts) || 0 }));
             raws = rawMsgs.map((m) => m.text);
@@ -990,7 +1186,7 @@ export function createMemoryEngine({
       }
       log(`7 天记忆·日终：${bounds.today} 已归档 ${archived} 个文件（保留 ${bounds.windowDays} 天：${bounds.startDay} 起），下次日终标记 ${new Date(doneAt).toISOString()}`);
       for (const key of listSessions()) void rotate(key, { reason: 'daily' });
-      return { ok: true, today: bounds.today, windowStart: bounds.startDay, archived, profile, scoring, toneSummary, extract, gapRepair, episodeBuild, episodeSummary, entryExtract: entryExtractResult, claims: claimResult, reconcile };
+      return { ok: true, today: bounds.today, windowStart: bounds.startDay, archived, profile, scoring, toneSummary, extract, merge, gapRepair, episodeBuild, episodeSummary, entryExtract: entryExtractResult, claims: claimResult, reconcile, monthly: monthlyDigest, conflicts };
     } catch (error) {
       log(`7 天记忆·日终日维护失败：${error?.message ?? error}`);
       return { ok: false, error: String(error?.message ?? error) };
@@ -1047,6 +1243,7 @@ export function createMemoryEngine({
   async function tick(now = Date.now()) {
     try {
       if (!config().enabled) return { ok: false, skipped: 'disabled' };
+      if (!host.getOwnerKey?.()) return { ok: false, skipped: 'owner-channel-required' };
       if (s.dailyDue(now)) await runDailyMaintenance(now);
       else s.archiveOld(now);
       for (const key of listSessions()) void rotate(key);
@@ -1076,7 +1273,8 @@ export function createMemoryEngine({
   function doctorReport() {
     const c = config();
     try {
-      const report = doctor.checkDataDir(dataDir(), { config: c, modelWindow: Number(modelWindowTokens()) || 0 });
+      const ownerQQ = String(host.getOwnerKey?.() || '').replace(/^private:/, '');
+      const report = doctor.checkDataDir(dataDir(), { config: { ...c, ownerQQ }, modelWindow: Number(modelWindowTokens()) || 0 });
       const keys = listSessions();
       report.policyStates = keys.map((key) => ({ key, ...policyFor(key) }));
       return report;
@@ -1120,6 +1318,7 @@ export function createMemoryEngine({
     runDailyMaintenance,
     composePrompt,
     commitInjections,
+    reviewIntake,
     onInbound,
     search: scoringRun.search,
     ensureFallbackHandover,
@@ -1131,7 +1330,11 @@ export function createMemoryEngine({
     getDataDir: dataDir,
     policyFor,
     policyState,
+    capabilities: policy.capabilities,
+    defaultStateFor: policy.defaultStateFor,
     buildProjectedCard,
+    refreshProjection,
+    refreshProjectionIfStale,
     doctor: doctorReport,
     dueReminders,
     ackReminder,

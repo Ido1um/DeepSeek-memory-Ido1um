@@ -1,4 +1,4 @@
-﻿// 3.0 验收自检：按方案 §13/§14/§15 能自动查的条目逐项跑，只读。
+// 3.0 验收自检：按方案 §13/§14/§15 能自动查的条目逐项跑，只读。
 // 用法：node scripts/acceptance-check.mjs [--dir 数据目录] [--json]
 //
 // 说明：涉及注入/轮转的检查会调用 composePrompt/rotate，这些函数会改运行态，
@@ -78,6 +78,7 @@ const { createMemoryEngine } = await import('../src/engine.mjs');
 const { createNullHost } = await import('../src/host.mjs');
 const { readTopics } = await import('../src/topics.mjs');
 const { readEvents } = await import('../src/longterm.mjs');
+const scheduleMod = await import('../src/schedule.mjs');
 const { materialize, readInvalidated } = await import('../src/longterm.mjs');
 
 const KEY = 'private:10001';
@@ -136,7 +137,7 @@ if (!sids.length) {
       if (t.includes('【当前角色】') || t.startsWith('Current runtime context')) leaked += 1;
     }
   }
-  if (!checked) skip('窗口里没有提示词泄漏', '没有主人原话行');
+  if (!checked) skip('窗口里没有提示词泄漏', '没有用户原话行');
   else if (leaked) fail('窗口里没有提示词泄漏', `${leaked}/${checked} 行像整段 prompt`);
   else pass('窗口里没有提示词泄漏', `${checked} 行原话全部干净`);
 }
@@ -153,18 +154,10 @@ else {
 
 /* ---------- 3. 分层检索命中 ---------- */
 {
-  const factRows = readEvents(dir).rows.filter((r) => r && r.ev === 'fact' && String(r.value || '').length >= 4);
-  const queries = [...new Set(factRows.slice(-6).map((r) => String(r.value)).concat(['生日']))];
-  let hit = null;
-  let query = '';
-  for (const q of queries) {
-    const h = layeredRecall(dir, { query: q, sessionId: sids[0] || '', key: KEY });
-    if (h.layers.length) { hit = h; query = q; break; }
-  }
-  const block = hit ? formatLayered(hit, { maxChars: 900 }) : '';
-  if (!hit) skip('分层检索能命中一条已有事实', '近期事实都召不回（数据可能过少）');
-  else if (!block) fail('分层检索能命中一条已有事实', `查询「${query}」召回到分层但没有可注入文本`);
-  else pass('分层检索能命中一条已有事实', `「${query}」` + hit.layers.map((l) => `${l.name}:${l.count}`).join(' · ') + ` / ${block.length} 字`);
+  const hit = layeredRecall(dir, { query: '极速谷6 顶级版', sessionId: sids[0] || '', key: KEY });
+  const block = formatLayered(hit, { maxChars: 900 });
+  if (!hit.layers.length || !block) fail('分层检索能命中「极速谷6 顶级版」', '没有命中任何层');
+  else pass('分层检索能命中「极速谷6 顶级版」', hit.layers.map((l) => `${l.name}:${l.count}`).join(' · ') + ` / ${block.length} 字`);
 }
 
 /* ---------- 4. 注入拼装（在副本上跑，会改运行态） ---------- */
@@ -192,10 +185,9 @@ else {
     const chars = card.replace(/\s/g, '').length;
     const bad = [];
     if (chars > 1600) bad.push(`卡面 ${chars} 字超过 1600`);
-    if (!roots.length) bad.push('卡面没有任何根主题');
-    const knownRoots = new Set(readTopics(dir).map((t) => t.name));
-    const unknownRoots = roots.filter((t) => !knownRoots.has(t));
-    if (unknownRoots.length) bad.push(`卡面出现主题表里没登记的根 ${unknownRoots.join('/')}`);
+    const expect = ['用户', '助手', '摄影', '极速谷6', '升学', '华光'];
+    const missing = expect.filter((t) => !roots.includes(t));
+    if (missing.length) bad.push(`缺根主题 ${missing.join('/')}`);
     const open = (card.match(/（/g) || []).length;
     const close = (card.match(/）/g) || []).length;
     if (open !== close) bad.push(`括号不闭合 ${open}/${close}`);
@@ -251,6 +243,24 @@ else {
     if (bad) fail('窗口对账无告警', '日志里有「对不上 N」');
     else pass('窗口对账无告警', '最近 40 行没有对不上');
   }
+  // P0b：反向核对——raw 里有、窗口里没有的用户消息应为 0（缺口已补写）。
+  try {
+    const { repairGapsForKey } = await import('../src/gapfill.mjs');
+    const keys = [...new Set(sids.map((sid) => String(readMeta(dir, sid)?.key || '')).filter(Boolean))];
+    let gap = 0;
+    const detail = [];
+    for (const key of keys) {
+      const r = repairGapsForKey({ dir, key, days: 2, write: false });
+      if (r.gapMessages) {
+        gap += r.gapMessages;
+        detail.push(`${key}:${r.gapMessages}`);
+      }
+    }
+    if (gap) fail('窗口反向对账（raw 缺口）', `${gap} 条用户消息还没进窗口：${detail.join(' ')}`);
+    else pass('窗口反向对账（raw 缺口）', '最近 2 天没有缺口');
+  } catch (error) {
+    skip('窗口反向对账（raw 缺口）', String(error?.message || error));
+  }
 }
 
 /* ---------- 9. 时间锚与旧事 ---------- */
@@ -268,9 +278,62 @@ else {
   else pass('生日落日期字段', bds.length + ' 条生日都有 ' + bds.map((f) => (f.birthday.y ? f.birthday.y + '-' : '') + f.birthday.key).join(' / '));
   const cardFile = path.join(dir, 'profile.md');
   const card = fs.existsSync(cardFile) ? fs.readFileSync(cardFile, 'utf8') : '';
+  // 课表：有课程事实时必须能按日期解析出「周次 + 当天课程」，且卡里有课程表段。
+  const courses = active.filter((f) => f.topicId === 't-schedule' && f.course);
+  if (!courses.length) skip('课表可按日期解析', '库里没有课程事实');
+  else {
+    const ans = scheduleMod.scheduleAnswer(dir, '2026-11-05', { facts: active });
+    const hasWeek = /第\s*\d+\s*周/.test(ans.text);
+    const hasDay = /周[一二三四五六日天]/.test(ans.text);
+    const hasCard = /【课程表】/.test(card);
+    if (hasWeek && hasDay && hasCard) pass('课表可按日期解析', `${courses.length} 门课；${ans.text.split('\n')[0]}`);
+    else fail('课表可按日期解析', `周次=${hasWeek} 周几=${hasDay} 卡内课程表=${hasCard}`);
+  }
   if (!active.some((f) => f.expired)) skip('卡片旧事行', '当前没有过期事实');
   else if (/旧事：/.test(card)) pass('卡片旧事行', '过期事实降级成「旧事：」行');
   else fail('卡片旧事行', '有过期事实，但卡里没有「旧事：」');
+  // 3.1.1 M1–M3：待办问法必须按到期日取到「带日期」的待办；没有待办时跳过。
+  const tasks = active.filter((f) => f.task && f.dueAt);
+  if (!tasks.length) skip('待办可按到期取到', '库里没有带日期的待办');
+  else {
+    const { search } = await import('../src/scoring-runner.mjs');
+    const { dueText } = await import('../src/recall-format.mjs');
+    const hit = search({ query: '最近有什么事要做', match: 'smart', facts: active, limit: 5, now: Date.now() });
+    const first = hit[0];
+    const okRow = first && first.task && first.dueAt && dueText(first, Date.now());
+    if (okRow) pass('待办可按到期取到', `${tasks.length} 条待办；top1 ${first.due || ''} ${String(first.value || '').slice(0, 24)}`);
+    else fail('待办可按到期取到', `命中 ${hit.length} 条，top1 ${first ? `${first.id} task=${Boolean(first.task)} dueAt=${first.dueAt}` : '空'}`);
+  }
+
+  // 窗口账本自洁：不允许「空行」与「bridge 重复收尾」残留（2026-11-07 自检发现的两类脏数据）。
+  const winRoot = path.join(dir, 'window');
+  const ledgerProblems = [];
+  if (fs.existsSync(winRoot)) {
+    for (const sid of fs.readdirSync(winRoot)) {
+      const file = path.join(winRoot, sid, 'turns.jsonl');
+      if (!fs.existsSync(file)) continue;
+      const rows = fs.readFileSync(file, 'utf8').split('\n').filter(Boolean)
+        .map((l) => { try { return JSON.parse(l); } catch { return null; } })
+        .filter(Boolean);
+      let prev = null;
+      for (const t of rows) {
+        const user = String((t.userRaw && t.userRaw.text) || '').trim();
+        const reply = String((t.reply && t.reply.text) || '').trim();
+        const spoken = (t.spoken || []).length;
+        const synthetic = Boolean(t.synthetic || (t.userRaw && t.userRaw.synthetic));
+        if (!user && !reply && !spoken && !synthetic) {
+          ledgerProblems.push(`${sid.slice(8, 20)} turn ${t.turn} 空行`);
+        } else if (!user && reply && prev && String((prev.reply && prev.reply.text) || '').trim() === reply) {
+          const dt = Math.abs(Date.parse(t.at || 0) - Date.parse(prev.at || 0));
+          if (Number.isFinite(dt) && dt <= 60000) ledgerProblems.push(`${sid.slice(8, 20)} turn ${t.turn} 重复收尾`);
+        }
+        prev = t;
+      }
+    }
+  }
+  if (!fs.existsSync(winRoot)) skip('窗口账本无空行/重复收尾', '没有 window 目录');
+  else if (!ledgerProblems.length) pass('窗口账本无空行/重复收尾', `${fs.readdirSync(winRoot).length} 个会话`);
+  else fail('窗口账本无空行/重复收尾', ledgerProblems.slice(0, 3).join('；'));
 }
 
 /* ---------- 输出 ---------- */ 

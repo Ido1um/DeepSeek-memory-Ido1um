@@ -11,6 +11,8 @@
 //
 // 这里统一用 entry = { value, fact } 表示候选，避免字符串数组和事实数组下标错位。
 
+import { similarValue } from './value-dedupe.mjs';
+
 export const META_NOISE_RE = /(记忆方案|记忆引擎|记忆系统|事实卡上限|注入预算|轮转阈值|上下文窗口|滚动窗口|7\s*天热备|冷备份方案|脱敏|影子测试|久远记忆|记忆只剩|只剩日志|日志能翻出)/;
 
 const TIER_RANK = { hard: 3, long: 2, general: 1, temp: 0 };
@@ -132,9 +134,10 @@ function idsNear(a, b) {
   return hit >= 2 && hit / Math.min(ia.size, ib.size) >= 0.6;
 }
 
-export function nearDup(a, b) {
+export function nearDup(a, b, slot = '') {
   if (!a || !b) return false;
   if (a === b) return true;
+  if (similarValue(a, b, { slot })) return true;
   if (a.includes(b) || b.includes(a)) return true;
   if (idsNear(a, b)) return true;
   const ta = tokensOf(a);
@@ -150,10 +153,10 @@ export function toEntries(values, facts = [], opts = {}) {
 }
 
 /** 去重：同一条说法只留更完整的那条（事实取更完整那条的）。 */
-export function dedupeEntries(entries) {
+export function dedupeEntries(entries, slot = '') {
   const out = [];
   for (const e of entries) {
-    const idx = out.findIndex((x) => nearDup(x.value, e.value));
+    const idx = out.findIndex((x) => nearDup(x.value, e.value, slot));
     if (idx >= 0) {
       if (e.value.length > out[idx].value.length) out[idx] = e;
       continue;
@@ -185,7 +188,7 @@ export function pruneCrossSlot(slotEntries, canonical = ['gear', 'game', 'editio
   const out = {};
   const canon = canonical.flatMap((s) => (slotEntries[s] || []).map((e) => e.value)).filter(Boolean);
   for (const [slot, arr] of Object.entries(slotEntries)) {
-    const entries = dedupeEntries(arr);
+    const entries = dedupeEntries(arr, slot);
     out[slot] = entries.filter((e) => {
       if (canonical.includes(slot)) return true;
       return !canon.some((c) => (c && coverage(c, e.value) >= 0.8) || nearDup(c, e.value));

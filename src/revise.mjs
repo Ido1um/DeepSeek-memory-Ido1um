@@ -32,7 +32,9 @@ export function validateRevision({ value, text, validUntil, reason } = {}, { cfg
   if (v && v.length > cfgN.maxValueChars) return { ok: false, code: 'value-too-long', reason: `值最多 ${cfgN.maxValueChars} 字` };
   if (t && t.length > 400) return { ok: false, code: 'text-too-long', reason: '正文最多 400 字' };
   let until = undefined;
-  if (validUntil !== undefined && validUntil !== null && validUntil !== '') {
+  if (validUntil === 0) {
+    until = 0;
+  } else if (validUntil !== undefined && validUntil !== null && validUntil !== '') {
     const ms = Number(validUntil) || Date.parse(String(validUntil));
     if (!Number.isFinite(ms) || ms <= 0) return { ok: false, code: 'bad-until', reason: 'validUntil 不是合法时间' };
     until = ms;
@@ -52,19 +54,32 @@ function appendHistory(dir, row) {
 
 export function readFactHistory(dir, id) {
   const file = historyPath(dir);
-  if (!fs.existsSync(file)) return [];
   const rows = [];
-  for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
+  for (const line of (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').split('\n') : [])) {
     if (!line.trim()) continue;
     try {
       const row = JSON.parse(line);
       if (row.id === id) rows.push(row);
     } catch {}
   }
-  return rows;
+  const nightly = new Map();
+  for (const ev of readEvents(dir).rows) {
+    if (ev.id !== id) continue;
+    if (ev.nightly?.kind === 'rewrite') {
+      const { before, after, proposalId, evidence } = ev.nightly;
+      nightly.set(proposalId, ev.nightly);
+      rows.push({ id, at: ev.at, by: ev.by, reason: ev.reason, revision: ev.revision, before, after,
+        source: 'nightly-writeback', proposalId, evidence });
+    } else if (ev.nightlyUndo && nightly.has(ev.nightlyUndo)) {
+      const { before, after } = nightly.get(ev.nightlyUndo);
+      rows.push({ id, at: ev.at, by: ev.by, reason: ev.reason, before: after, after: before,
+        source: 'nightly-undo', proposalId: ev.nightlyUndo });
+    }
+  }
+  return rows.sort((a, b) => (Number(a.at) || Date.parse(a.at) || 0) - (Number(b.at) || Date.parse(b.at) || 0));
 }
 
-export function reviseFact(dir, id, patch = {}, { by = 'owner', role = 'owner', cfg = REVISE_DEFAULTS, now = Date.now() } = {}) {
+export function reviseFact(dir, id, patch = {}, { by = 'owner', role = 'owner', cfg = REVISE_DEFAULTS, now = Date.now(), adjudication } = {}) {
   const cfgN = normalizeRevise(cfg);
   if (!cfgN.enabled) return { ok: false, code: 'disabled', reason: '改记忆功能已关闭' };
   const facts = materialize(readEvents(dir).rows, readInvalidated(dir), now);
@@ -83,7 +98,8 @@ export function reviseFact(dir, id, patch = {}, { by = 'owner', role = 'owner', 
     at,
     by: by === 'self' ? 'self' : 'owner',
     reason: v.reason || '',
-    revision: (Number(fact.versions) || 1) + 1
+    revision: (Number(fact.versions) || 1) + 1,
+    ...(adjudication ? { adjudication } : {})
   };
   if (v.value !== undefined) ev.value = v.value;
   if (v.text !== undefined) ev.text = v.text;
@@ -98,7 +114,8 @@ export function reviseFact(dir, id, patch = {}, { by = 'owner', role = 'owner', 
     revision: ev.revision,
     before,
     after,
-    source: 'revise'
+    source: adjudication ? 'dsh-model' : 'revise',
+    ...(adjudication ? { adjudication } : {})
   });
   const updated = materialize(readEvents(dir).rows, readInvalidated(dir), now).find((f) => f.id === id);
   return { ok: true, action: 'revise', before, after, fact: updated };

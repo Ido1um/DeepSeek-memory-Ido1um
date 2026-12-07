@@ -37,7 +37,7 @@ export function normalizeCardConfig(raw = {}) {
 }
 
 function bulletOf(fact) {
-  const text = String(fact?.value || fact?.text || '').replace(/\s+/g, ' ').trim();
+  const text = String((fact?.lastRewriteAt && fact?.text) || fact?.value || fact?.text || '').replace(/\s+/g, ' ').trim();
   if (!text) return '';
   const rawLabel = String(fact?.label || fact?.pattern || '').trim();
   // 内部标记算不上标签（回填/新记的普通事实用 profile/note 当 sig 前缀）

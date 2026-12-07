@@ -202,12 +202,23 @@ export function scheduleAnswer(dir, dateLike, { facts } = {}) {
   return { text: `${head}：\n${lines.join('\n')}`, items };
 }
 
-// 问法里的相对日期：今天/明天/后天；没有则 null。
+// 问法里的相对日期：今天/明天/后天/周X；没有则空串。
 export function dayHintOf(query, now = Date.now()) {
   const q = String(query || '');
   if (/后天/.test(q)) return dayKey(now + 2 * DAY_MS);
   if (/明天|明早/.test(q)) return dayKey(now + DAY_MS);
   if (/今天|今早|今晚/.test(q)) return dayKey(now);
+  // 「周五/星期五/礼拜五」→ 最近的未来那一天（今天就是则今天）
+  const m = q.match(/(?:周|星期|礼拜)([一二三四五六日天1-7])/);
+  if (m) {
+    const map = { 一: 1, 二: 2, 三: 3, 四: 4, 五: 5, 六: 6, 日: 7, 天: 7, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6, 7: 7 };
+    const target = map[m[1]] || 0;
+    if (target) {
+      const todayWd = weekdayOf(dayKey(now));
+      const delta = (target - todayWd + 7) % 7;
+      return dayKey(now + delta * DAY_MS);
+    }
+  }
   return '';
 }
 

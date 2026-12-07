@@ -5,6 +5,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { isSyntheticPrompt, readTurns, sha1 } from './window.mjs';
+import { readPrivateChatLog } from './store.mjs';
 
 export const EPISODE_VERSION = 1;
 export const MAX_GAP_MS = 90 * 60 * 1000;
@@ -39,7 +40,7 @@ export function dayOf(iso) {
 }
 
 function ms(iso) {
-  const t = Date.parse(iso);
+  const t = typeof iso === 'number' ? iso : Date.parse(iso);
   return Number.isFinite(t) ? t : 0;
 }
 
@@ -131,7 +132,8 @@ export function episodeFromTurns(seg, { fidelity = '', key = '' } = {}) {
       turn: Number(r.turn) || 0,
       at: String(r.at || ''),
       kind: isWakeTurn(r) ? 'wake' : 'user',
-      head: head(plain(r?.userRaw?.text || r?.spoken?.[0]?.text || ''), 80)
+      head: head(plain(r?.userRaw?.text || r?.spoken?.[0]?.text || ''), 80),
+      ...(r.userRaw?.msgIds?.length ? { messageIds: [...r.userRaw.msgIds] } : {})
     })),
     syntheticTurns,
     thoughts,
@@ -146,6 +148,54 @@ export function episodeFromTurns(seg, { fidelity = '', key = '' } = {}) {
 
 export function episodesFile(dir, month) {
   return path.join(String(dir || ''), 'episodes', `${month}.jsonl`);
+}
+
+export function findEpisode(dir, reference) {
+  const ref = String(reference || '').trim().replace(/^#/, '');
+  if (!ref) return null;
+  const episodes = readEpisodes(dir);
+  const exact = episodes.find(ep => ep.id === ref);
+  if (exact) return exact;
+  const short = ref.replace(/^ep-/, '');
+  const matches = episodes.filter(ep => String(ep.id).endsWith(`-${short}`));
+  return matches.length === 1 ? matches[0] : null;
+}
+
+export function episodeTurns(dir, episode, { from = 0, to = 0 } = {}) {
+  const rows = readTurns(dir, episode.sessionId).filter(row =>
+    !episode.key || !row.key || row.key === episode.key);
+  const ids = [...new Set((episode.turns || []).map(row => Number(row.turn)).filter(n => n > 0))];
+  const inRange = n => (!from || n >= from) && (!to || n <= to);
+  if (ids.length) {
+    const byId = new Map(rows.map(row => [Number(row.turn), row]));
+    const wanted = ids.filter(inRange);
+    const rawRefs = episode.turns.filter(row => wanted.includes(Number(row.turn))
+      && !byId.has(Number(row.turn)) && Array.isArray(row.messageIds) && row.messageIds.length);
+    if (rawRefs.length && /^private:\d+$/.test(episode.key || '')) {
+      const original = new Map(readPrivateChatLog(dir, episode.key).rows
+        .filter(row => row.role === 'user' && row.messageId && typeof row.text === 'string')
+        .map(row => [String(row.messageId), row]));
+      for (const ref of rawRefs) {
+        const messages = ref.messageIds.map(id => original.get(String(id)));
+        if (messages.some(row => !row?.text?.trim())) continue;
+        byId.set(Number(ref.turn), { turn: Number(ref.turn), at: ref.at, key: episode.key,
+          sessionId: episode.sessionId, fidelity: 'raw-message-id',
+          userRaw: { text: messages.map(row => row.review?.text || row.text).join('\n'), msgIds: ref.messageIds } });
+      }
+    }
+    const found = wanted.map(id => byId.get(id)).filter(Boolean);
+    return { rows: found, missing: wanted.filter(id => !byId.has(id)), total: rows.length };
+  }
+  const lower = Number(episode.turnFrom) || 0;
+  const upper = Number(episode.turnTo) || 0;
+  const start = ms(episode.atFrom);
+  const end = ms(episode.atTo);
+  const found = lower && upper >= lower ? rows.filter(row => {
+    const n = Number(row.turn);
+    const at = ms(row.at);
+    return n >= lower && n <= upper && inRange(n) && (!start || at >= start) && (!end || at <= end);
+  }) : [];
+  return { rows: found, missing: [], total: rows.length };
 }
 
 function monthOf(day) {

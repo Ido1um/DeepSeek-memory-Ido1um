@@ -6,6 +6,7 @@
 // - 默认只写 state/extract-shadow.jsonl（不写事件流）；modelWrite=true 才落 fact 事件；
 // - 任何失败都只记影子行与返回值，不抛异常、不阻塞日终。
 import fs from 'node:fs';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 import { recentMessages } from './store.mjs';
@@ -17,10 +18,12 @@ import { classOf, subjectTag } from './facts.mjs';
 import { attrsOf, fragmentsOf, loadV10 } from './v10.mjs';
 import { normalizeNote } from './scoring-runner.mjs';
 import { appendCandidates, readCandidates } from './candidates.mjs';
+import { bindEvidence, supportsValue } from './source-evidence.mjs';
 
 export const EXTRACT_DEFAULTS = {
   enabled: false,
   modelWrite: false,
+  mergeIntoEntry: false,
   batchSize: 24,
   maxBatchesPerDay: 6,
   maxFactsPerDay: 8,
@@ -116,7 +119,10 @@ export function normalizeExtract(raw = {}) {
   const r = raw && typeof raw === 'object' ? raw : {};
   return {
     enabled: r.enabled === true,
+    checkpoint: r.checkpoint === true,
     modelWrite: r.modelWrite === true,
+    mergeIntoEntry: r.mergeIntoEntry === true,
+    mode: ['write', 'shadow'].includes(r.mode) ? r.mode : undefined,
     batchSize: Math.round(num(r.batchSize, EXTRACT_DEFAULTS.batchSize, 10, 40)),
     maxBatchesPerDay: Math.round(num(r.maxBatchesPerDay, EXTRACT_DEFAULTS.maxBatchesPerDay, 1, 24)),
     maxFactsPerDay: Math.round(num(r.maxFactsPerDay, EXTRACT_DEFAULTS.maxFactsPerDay, 1, 40)),
@@ -142,23 +148,23 @@ const SKIP_MARKERS = /\[(图片|语音|视频|表情|动图|文件|位置|转发
 
 /** 当天用户侧、值得看的消息（按时间正序）；过滤附件/命令/太短/重复。 */
 export function pickMessages(rows = [], now = Date.now(), cfg = EXTRACT_DEFAULTS) {
-  const start = startOfLocalDay(now);
+  const start = startOfLocalDay(cfg.checkpoint ? now - 86_400_000 : now);
   const out = [];
   let lastText = '';
   for (const row of Array.isArray(rows) ? rows : []) {
     if (!row || row.role !== 'user') continue;
     const ts = new Date(row.ts).getTime();
     if (!Number.isFinite(ts) || ts < start || ts > now) continue;
-    const text = String(row.text ?? '').replace(/\s+/g, ' ').trim();
+    const text = String(row.text ?? '').trim();
     if (text.length < 6 || text.length > 400) continue;
     if (SKIP_MARKERS.test(text)) continue;
     if (/^[/!.]/.test(text)) continue;
     if (text === lastText) continue;
     lastText = text;
-    out.push({ text, ts });
+    out.push({ text, ts, messageId: String(row.messageId || ''), channel: String(row.key || '') });
   }
   const cap = Math.max(20, Number(cfg.maxMessagesPerDay) || EXTRACT_DEFAULTS.maxMessagesPerDay);
-  return out.slice(-cap);
+  return cfg.checkpoint ? out.slice(0, cap) : out.slice(-cap);
 }
 
 /** 按条数与字符预算切批。 */
@@ -454,15 +460,7 @@ export function candidateToEvent(cand, { now = Date.now(), cfg = EXTRACT_DEFAULT
     ...(cand.due ? { task: true, due: cand.due, dueAt, duePhrase: cand.quote.slice(0, 40) } : {})
   };
 
-  if (v10cfg && v10cfg.enabled) {
-    const a = attrsOf(`${cand.quote} ${cand.value}`);
-    if (a.emo != null) {
-      row.emo = a.emo;
-      row.rel = a.rel || 0;
-      row.scene = a.scene || [];
-      row.fragments = fragmentsOf(cand.quote, cand.value, v10cfg.fragmentsMax || 3);
-    }
-  }
+  // 3.1.2 R3：不再派生 emo/rel/scene/fragments（v10 只保留激活值排序/注入门槛/总开关）。
   return row;
 }
 
@@ -570,6 +568,20 @@ function dayLabel(now) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+const cursorPath = (dir) => path.join(dir, 'state', 'extract-message-cursor.json');
+const messageKey = (row) => createHash('sha256').update(JSON.stringify([
+  row.key || row.channel, row.messageId || '', Number(row.ts) || Date.parse(row.ts), String(row.text || '').trim()
+])).digest('hex');
+
+export function checkpointModelExtract(dir, ownerKey, mode, processed) {
+  if (!processed?.length) return;
+  const file = cursorPath(dir);
+  const cursor = lt.readJson(file, {});
+  const key = JSON.stringify([ownerKey, mode]);
+  const all = new Set([...(cursor[key] || []), ...processed]);
+  lt.writeJson(file, { ...cursor, [key]: [...all].slice(-4096) });
+}
+
 /**
  * 跑一次日终抽取。返回统计；不抛异常。
  * callModel 可注入（测试用假模型）。
@@ -585,13 +597,18 @@ export async function runModelExtract({
 } = {}) {
   const startedAt = Date.now();
   const c = normalizeExtract(cfg);
-  const empty = { skipped: 'disabled', batches: 0, messages: 0, candidates: 0, passed: 0, dropped: 0, written: 0, pooled: 0, byReason: {}, ms: 0 };
+  const empty = { skipped: 'disabled', batches: 0, messages: 0, candidates: 0, passed: 0, dropped: 0, written: 0, pooled: 0, merged: 0, candidatesPassed: [], pendingCandidates: [], byReason: {}, ms: 0 };
   if (!c.enabled) return empty;
   if (!ownerKey) return { ...empty, skipped: 'no-owner' };
 
   let rows = [];
   try {
-    rows = recentMessages(ownerKey, Math.max(400, c.maxMessagesPerDay * 2));
+    rows = recentMessages(ownerKey, Math.max(400, c.maxMessagesPerDay * 3), dir);
+    if (c.checkpoint) {
+      const cursor = lt.readJson(cursorPath(dir), {});
+      const done = new Set(cursor[JSON.stringify([ownerKey, c.mode])] || []);
+      rows = rows.filter((row) => !done.has(messageKey(row)));
+    }
   } catch (error) {
     log(`记忆抽取：读取消息失败（${error?.message ?? error}）`);
     return { ...empty, skipped: 'read-error' };
@@ -629,6 +646,8 @@ export async function runModelExtract({
   const stats = { ...empty, skipped: '', messages: messages.length, batches: 0, candidates: 0, passed: 0, dropped: 0, written: 0, pooled: 0, byReason: {}, ms: 0 };
   const shadowRows = [];
   const passed = [];
+  const pending = [];
+  const processed = [];
   const seen = new Map();
   const day = dayLabel(now);
 
@@ -677,6 +696,7 @@ export async function runModelExtract({
       continue;
     }
 
+    if (c.checkpoint) processed.push(...batch.map(messageKey));
     for (const raw of parsed.candidates) {
       stats.candidates += 1;
       const v = validateCandidate(raw, { messages: batch, now, cfg: c, scoring });
@@ -690,7 +710,16 @@ export async function runModelExtract({
         else seen.set(key, v.candidate);
         if (!reason) {
           v.candidate.srcMsgIndex = srcIdx + 1;
-          passed.push(v.candidate);
+          // R2：记下这句话说出的时间，合流写库时作为 saidAt（不能用"现在"，否则待办/相对时间全错）
+          const source = bindEvidence(batch.map((row) => ({ ...row, at: row.ts, speaker: 'user' })), v.candidate.quote);
+          if (!source || !supportsValue(v.candidate.value, v.candidate.quote, batch[srcIdx]?.text)) {
+            reason = 'evidence-pending';
+            if (source) pending.push({ ...v.candidate, source, saidAt: source.at, pending: true });
+          } else {
+            v.candidate.saidAt = source.at;
+            v.candidate.source = source;
+            passed.push(v.candidate);
+          }
         }
       }
       if (reason) stats.byReason[reason] = (stats.byReason[reason] || 0) + 1;
@@ -718,11 +747,24 @@ export async function runModelExtract({
   }
   stats.passed = capped.length;
   stats.dropped = stats.candidates - stats.passed;
+  stats.processed = processed;
+
+  // R2（2.1 退役第二步）：不再单独写候选池/影子文件。
+  // 通过项直接交给 entry 写库路径（engine 调 extract-episode.mergeCandidates），
+  // 与情境抽取共用同一套「主题+槽位 / 单值 supersede / 她自己写的优先」规则。
+  if (c.mergeIntoEntry) {
+    stats.candidatesPassed = capped;
+    stats.pendingCandidates = pending.slice(0, c.maxFactsPerDay);
+    stats.merged = capped.length;
+    stats.ms = Date.now() - startedAt;
+    appendShadowLines(dir, shadowRows);
+    return stats;
+  }
 
   // v11：抽取结果只进候选池，不直接写事实库。
   // 事实库的唯一入口是日终 merge 阶段（合并/升级/否决之后才写 fact），
   // 这样一条 37.5% 精确率的模型候选不会污染卡片和检索。
-  if (capped.length) {
+  if (capped.length && c.mode !== 'shadow') {
     try {
       const rows = capped.map((cand) => ({
         ...cand,

@@ -87,7 +87,7 @@ test('card-tree：没挂主题的事兜底进「其他」，不丢', () => {
 test('card-tree：单条值截断，预算不够时整块丢弃并注明省略，硬事实优先', () => {
   const long = 'X'.repeat(110);
   const facts = [
-    fact({ topicId: 't-identity', slot: 'birthday', value: '2007-09-05 生', tier: 'hard' }),
+    fact({ topicId: 't-identity', slot: 'birthday', value: '1999-06-18 生', tier: 'hard' }),
     fact({ topicId: 't-horizon6', slot: 'game', value: `极速谷6 ${long}`, tier: 'general' }),
     fact({ topicId: 't-photo', slot: 'gear', value: `相机 ${long}`, tier: 'general' }),
     fact({ topicId: 't-plan', slot: 'plan', value: `升学 ${long}`, tier: 'general' })
@@ -125,7 +125,7 @@ test('card-tree：一句话里两个人都有的事归到「我们之间」', ()
 
 test('card-tree：值截断后括号闭合，不留半个括号', () => {
   const facts = [
-    fact({ topicId: 't-identity', slot: 'nickname', value: '助手（小名小助手，用户有时也叫她小鲸鱼，叫哪个都行）' }),
+    fact({ topicId: 't-identity', slot: 'nickname', value: '助手（小名小助手，用户有时也叫她小助手，叫哪个都行）' }),
     fact({ topicId: 't-photo', slot: 'pref', value: '喜欢拍夜景（尤其是城市灯光和月亮，还有雨后的反光路面' })
   ];
   const r = buildTreeCard(facts, { maxChars: 1500, valueChars: 24 }, [...TOPICS, { id: 't-us', name: '我们之间' }]);
@@ -137,11 +137,11 @@ test('card-tree：值截断后括号闭合，不留半个括号', () => {
 
 test('生日不靠文案：从 birthday 字段渲染成「生日：YYYY年M月D日」', () => {
   const facts = [
-    fact({ id: 'bd-owner', topicId: 't-identity', slot: 'birthday', value: '用户 2007 年 9 月 5 日生，示例省份人', tier: 'hard', birthday: { y: 2007, m: 9, d: 5, key: '09-05', yearly: true, who: 'owner' } }),
+    fact({ id: 'bd-owner', topicId: 't-identity', slot: 'birthday', value: '用户 1999 年 6 月 18 日生，示例省份人', tier: 'hard', birthday: { y: 1999, m: 6, d: 18, key: '06-18', yearly: true, who: 'owner' } }),
     fact({ id: 'bd-bot', topicId: 't-bot', slot: 'birthday', value: '助手生日是3月15日', tier: 'hard', birthday: { y: 2023, m: 3, d: 15, key: '03-15', yearly: true, who: 'bot' } })
   ];
   const card = buildTreeCard(facts, { maxChars: 1500 }, TOPICS);
-  assert.match(card.text, /【用户】[\s\S]*生日：2007年9月5日/);
+  assert.match(card.text, /【用户】[\s\S]*生日：1999年6月18日/);
   assert.match(card.text, /【助手】[\s\S]*生日：2023年3月15日/);
   assert.equal((card.text.match(/生日：/g) || []).length, 2);
 });
