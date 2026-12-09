@@ -3,7 +3,7 @@
 > **本地优先、可审计、会遗忘、能轮转的结构化长期记忆内核**  
 > 驱动 **[Lumielle（星语）](https://github.com/Ido1um/DeepSeek-memory-partner)**（原 DSMP）的核心记忆引擎 · 独立可嵌入 Node.js 包
 
-[English](README.en.md) · [3.1.3 发布说明](docs/Rune-3.1.3.md) · [集成指南](docs/集成指南.md) · [排障指南](docs/排障.md) · [变更记录](CHANGELOG.md) · [Lumielle（星语）](https://github.com/Ido1um/DeepSeek-memory-partner) · [DSMP-Benchmark](https://github.com/Ido1um/DSMP-Benchmark) · [MIT License](LICENSE)
+[English](README.en.md) · [3.1.3 发布说明](docs/Rune-3.1.3.md) · [集成指南](docs/集成指南.md) · [排障指南](docs/排障.md) · [变更记录](CHANGELOG.md) · [Lumielle（星语）](https://github.com/Ido1um/DeepSeek-memory-partner) · [DSMP-Benchmark](https://github.com/Ido1um/DSMP-Benchmark) · [AGPL-3.0-only](LICENSE)
 
 **Rune** 是一套面向对话式 AI 伙伴的**结构化长期记忆内核**。它不把历史对话一股脑塞进不可见的向量黑盒，而是以纯本地 JSONL / Markdown 文件构建**可追溯、可修订、有时间锚、可自动遗忘与会话轮转**的多层记忆系统——既可以作为 **[Lumielle（星语）](https://github.com/Ido1um/DeepSeek-memory-partner)** 的内置记忆内核运行，也可以零外部数据库直接嵌入任意 Node.js 宿主或通过 MCP Server 独立调用。
 
@@ -170,4 +170,6 @@ npm run workbench
 
 ## 许可证
 
-本项目基于 [MIT License](LICENSE) 开源。
+版权所有 © 2026 Ido1um。
+
+当前源码采用 [GNU Affero 通用公共许可证第 3 版](LICENSE)（仅第 3 版，SPDX 标识符为 `AGPL-3.0-only`）。已发布版本的许可条款以对应标签中的许可证文件为准。

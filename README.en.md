@@ -3,7 +3,7 @@
 > **A local-first, auditable, forgetting-aware, rotation-ready structured long-term memory kernel**  
 > The core memory engine powering **[Lumielle (星语)](https://github.com/Ido1um/DeepSeek-memory-partner)** (formerly DSMP) — packaged standalone for any Node.js or MCP host.
 
-[中文说明](README.md) · [3.1.3 Release Notes](docs/Rune-3.1.3.md) · [Integration Guide](docs/集成指南.md) · [Troubleshooting](docs/排障.md) · [Changelog](CHANGELOG.md) · [Lumielle (星语)](https://github.com/Ido1um/DeepSeek-memory-partner) · [DSMP-Benchmark](https://github.com/Ido1um/DSMP-Benchmark) · [MIT License](LICENSE)
+[中文说明](README.md) · [3.1.3 Release Notes](docs/Rune-3.1.3.md) · [Integration Guide](docs/集成指南.md) · [Troubleshooting](docs/排障.md) · [Changelog](CHANGELOG.md) · [Lumielle (星语)](https://github.com/Ido1um/DeepSeek-memory-partner) · [DSMP-Benchmark](https://github.com/Ido1um/DSMP-Benchmark) · [AGPL-3.0-only](LICENSE)
 
 **Rune** is a structured long-term memory kernel for conversational AI companions. Rather than burying chat logs in an opaque vector store, Rune organizes dialogue into plain-text, inspectable local files (JSONL + Markdown) with explicit timestamps, versioned revision chains, importance decay, controlled nightly reviews, and bounded session handovers.
 
@@ -100,4 +100,5 @@ npm run workbench                         # Optional local UI on 127.0.0.1:7351
 
 - **Local-first**: All logs, facts, media, and digests stay in your local directory; zero telemetry.
 - **Sanitized public release**: Ships only sanitized source code, synthetic test fixtures, and example templates—verified by `npm run scan:secrets`.
-- Released under the [MIT License](LICENSE).
+- This source tree is licensed under the [GNU Affero General Public License v3.0 only](LICENSE) (`AGPL-3.0-only`). Published releases retain the license terms included at their respective tags.
+- Copyright (c) 2026 Ido1um.
